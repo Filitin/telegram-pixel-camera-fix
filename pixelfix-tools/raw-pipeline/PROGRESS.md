@@ -100,3 +100,29 @@ Query answers (front camera 1):
   `availablePhysicalCameraRequestKeys`). Tapping 1x/0.5x goes back to the logical session.
   If the HAL refuses, it falls back to the old crop for that camera. Logs:
   `pixelfix telephoto`, `pixelfix tele session`, `pixelfix tele result`.
+- **pixelfix14 test (2026-12-13 00:32, dim room)**: the telephoto session works technically:
+  `isSessionConfigurationSupported=true`, active physical **4**, session swap 165–220 ms each
+  way. But the user found it not useful: (a) the tele needs ISO 1916 at 16.5 ms in that room
+  (main lens: ISO ~1100–1500 at 8.3 ms), so it looks noisy/dark, which is likely why the HAL
+  avoids it in dim light; (b) the swap is a hard cut, no smooth 1→5 glide; (c) pinch zoom on
+  the logical session never hands over to the tele (stays on physical 2). Also the physical
+  zoom key was not honoured (`teleZoom=1.0`, so 5x = native 4.29x). Open: keep the tele
+  session for 5x in good light only, add a pinch hand-over (with the same hard cut), or try a
+  session with phys 2 + phys 4 streams together and cross-fade in GL. Committed as `9208355`.
+
+## Phase 2 — RAW burst capture tool
+
+- **pixelfix15** (built 2026-12-13 00:44, commit `8983125`): "RAW burst (1 s)" button on the
+  debug RAW test screen. Presets: front 60 / front 30 (all streams on phys 7, RAW10 1920x1368,
+  preview on phys 7), back 60 / back 30 (logical 0, RAW10 2032x1532). 1.5 s warm-up, then 60
+  (or 30) frames written straight from the Image buffer on a writer thread (ImageReader 16
+  deep). Folder `files/raw-bursts/<yyyyMMdd-HHmmss>-<tag>/`: `frame_NNN.raw10` (rowStride
+  bytes/row, no header), `frames.jsonl` (per frame; metadata taken from the physical result
+  when the stream is physical), `static.json`, `gyro.csv` (±300 ms margin, REALTIME clock),
+  `burst.json` (frames, drops, write MB/s). OIS samples recorded where the camera offers them.
+- PC side (`raw-pipeline/`): `burst_io.py` (RAW10 unpack, verified exact on a synthetic
+  round trip), `check_burst.py` (summary + preview PNG: black level, shading map, camera WB
+  gains and CCM, gamma, rotation/mirror), `pull_bursts.py` (adb pull of new bursts).
+  Copies committed under `pixelfix-tools/raw-pipeline/`.
+- Open: real write speed on the phone (60 × 3.3 MB = 200 MB/s); if it drops frames, save
+  fewer frames or buffer more.
