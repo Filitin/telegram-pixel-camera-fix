@@ -15,6 +15,8 @@ import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.CaptureResult;
 import android.hardware.camera2.TotalCaptureResult;
+import android.hardware.camera2.params.OutputConfiguration;
+import android.hardware.camera2.params.SessionConfiguration;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.os.Build;
 import android.os.Handler;
@@ -34,6 +36,7 @@ import androidx.core.content.ContextCompat;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Locale;
 import java.util.Set;
 
@@ -204,6 +207,25 @@ final class RoundVideoCameraController {
     private static final long LENS_GLIDE_MIN_MS = 160L;
     private static final long LENS_GLIDE_MAX_MS = 340L;
     private float maximumZoomRatio = 1f;
+    /**
+     * pixelfix (pixelfix14): the Pixel HAL never hands the logical back camera over to the
+     * telephoto by itself in our video sessions, so the 5x button reconfigures the session with
+     * its only stream on the telephoto physical camera. Camera thread only.
+     */
+    private static final float PINCH_RANGE_FACTOR = 3f;
+    private static final float TELE_MIN_RATIO = 3f;
+    private String teleCameraId; // logical camera the fields below were read for
+    private String telePhysicalId;
+    private float teleRatio;
+    private Range<Float> teleZoomRange;
+    /** The wanted session type, read when a session is created. */
+    private boolean teleSessionWanted;
+    /** The session type that was requested last, adopted by onConfigured. */
+    private boolean teleSessionRequested;
+    /** The configured session streams from the telephoto only. */
+    private boolean teleSessionActive;
+    /** The HAL refused the telephoto session once; this camera uses the logical session only. */
+    private boolean teleRefused;
     private boolean torchEnabled;
     private boolean torchVerificationPending;
     private int torchVerificationFrames;
@@ -410,8 +432,93 @@ final class RoundVideoCameraController {
         Handler handler = cameraHandler;
         if (!active || handler == null) return false;
         diagnostics.log("pixelfix lens requested: ratio=" + target);
-        handler.post(() -> startLensGlide(target));
+        handler.post(() -> onLensRequested(target));
         return true;
+    }
+
+    /** pixelfix: a lens tap glides on the logical camera, or swaps to/from the telephoto session. */
+    private void onLensRequested(float target) {
+        if (!active || switchingCamera || target != lensRatio) return; // superseded by a newer tap
+        boolean wantTele = wantsTeleSession(target);
+        if (wantTele != teleSessionWanted) {
+            switchTeleSession(wantTele, target);
+        } else if (teleSessionWanted) {
+            cancelLensGlide();
+            zoomProgress = 0f;
+            shownLensRatio = target;
+            applyZoomRequest();
+        } else {
+            startLensGlide(target);
+        }
+    }
+
+    private boolean wantsTeleSession(float target) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || teleRefused || dualActiveMode
+                || activeFacing != RoundVideoSession.CameraFacing.BACK) {
+            return false;
+        }
+        resolveTelephoto();
+        return telePhysicalId != null && target >= teleRatio * 0.9f;
+    }
+
+    /**
+     * Finds the physical camera with the narrowest view in the logical back camera and its zoom
+     * ratio against the logical 1x: (focal length / sensor width) relative to the logical
+     * camera's own. Pixel 11 Pro: physical 4, 19.52 mm on a 6.45 mm wide sensor = 4.29x.
+     */
+    private void resolveTelephoto() {
+        String logicalId = cameraId;
+        CameraCharacteristics logical = characteristics;
+        if (logicalId == null || logical == null || logicalId.equals(teleCameraId)) return;
+        teleCameraId = logicalId;
+        telePhysicalId = null;
+        teleRatio = 0f;
+        teleZoomRange = null;
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return;
+        float logicalFov = viewNarrowness(logical);
+        if (logicalFov <= 0f) return;
+        for (String id : logical.getPhysicalCameraIds()) {
+            try {
+                CameraCharacteristics physical = cameraManager.getCameraCharacteristics(id);
+                float ratio = viewNarrowness(physical) / logicalFov;
+                if (ratio >= TELE_MIN_RATIO && ratio > teleRatio) {
+                    telePhysicalId = id;
+                    teleRatio = ratio;
+                    teleZoomRange = physical.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+                }
+            } catch (CameraAccessException | RuntimeException e) {
+                diagnostics.log("pixelfix tele lookup failed for physical " + id + ": " + e);
+            }
+        }
+        diagnostics.log("pixelfix telephoto: physicalId=" + telePhysicalId
+                + ", ratio=" + String.format(Locale.US, "%.2f", teleRatio)
+                + ", physicalZoomRange=" + teleZoomRange);
+    }
+
+    private static float viewNarrowness(@NonNull CameraCharacteristics c) {
+        float[] focal = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+        android.util.SizeF size = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+        if (focal == null || focal.length == 0 || size == null || size.getWidth() <= 0f) return 0f;
+        return focal[0] / size.getWidth();
+    }
+
+    private void switchTeleSession(boolean tele, float target) {
+        cancelLensGlide();
+        zoomProgress = 0f;
+        shownLensRatio = target;
+        appliedZoomRatio = target;
+        teleSessionWanted = tele;
+        diagnostics.log("pixelfix tele session " + (tele ? "on: physicalId=" + telePhysicalId : "off")
+                + ", lens=" + target);
+        createCaptureSession();
+    }
+
+    /** A new camera device starts on the logical session. */
+    private void resetTeleSession() {
+        teleSessionWanted = false;
+        teleSessionRequested = false;
+        teleSessionActive = false;
+        teleRefused = false;
     }
 
     boolean setTorchEnabled(boolean enabled) {
@@ -949,6 +1056,7 @@ final class RoundVideoCameraController {
         zoomProgress = 0f;
         lensRatio = 1f; // pixelfix: the other camera starts on its main lens
         cancelLensGlide();
+        resetTeleSession();
         shownLensRatio = 1f;
         appliedZoomRatio = 1f;
         pixelfixActivePhysicalId = null;
@@ -1546,7 +1654,10 @@ final class RoundVideoCameraController {
         try {
             captureSessionRequestedNs = SystemClock.elapsedRealtimeNanos();
             diagnostics.log("capture session requested: recording=" + recordingSize
-                    + ", fpsRange=" + activeFpsRange);
+                    + ", fpsRange=" + activeFpsRange
+                    + (teleSessionWanted ? ", telephoto=" + telePhysicalId : ""));
+            if (teleSessionWanted && createTeleCaptureSession(device)) return;
+            teleSessionRequested = false;
             device.createCaptureSession(
                     Arrays.asList(recordingSurface),
                     sessionCallback,
@@ -1561,6 +1672,43 @@ final class RoundVideoCameraController {
         }
     }
 
+    /**
+     * pixelfix: one stream, from the telephoto physical camera. Returns false (and the caller
+     * falls back to the logical session) when the HAL says no.
+     */
+    private boolean createTeleCaptureSession(@NonNull CameraDevice device)
+            throws CameraAccessException {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || telePhysicalId == null) return false;
+        OutputConfiguration output = new OutputConfiguration(recordingSurface);
+        output.setPhysicalCameraId(telePhysicalId);
+        Handler handler = cameraHandler;
+        SessionConfiguration config = new SessionConfiguration(
+                SessionConfiguration.SESSION_REGULAR,
+                Collections.singletonList(output),
+                command -> {
+                    if (handler != null) handler.post(command);
+                },
+                sessionCallback
+        );
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            Boolean supported = null;
+            try {
+                supported = device.isSessionConfigurationSupported(config);
+            } catch (UnsupportedOperationException | IllegalArgumentException e) {
+                diagnostics.log("pixelfix tele session support unknown: " + e);
+            }
+            diagnostics.log("pixelfix tele session supported=" + supported);
+            if (Boolean.FALSE.equals(supported)) {
+                teleRefused = true;
+                teleSessionWanted = false;
+                return false;
+            }
+        }
+        teleSessionRequested = true;
+        device.createCaptureSession(config);
+        return true;
+    }
+
     private final CameraCaptureSession.StateCallback sessionCallback =
             new CameraCaptureSession.StateCallback() {
                 @Override
@@ -1573,6 +1721,7 @@ final class RoundVideoCameraController {
                         return;
                     }
                     captureSession = session;
+                    teleSessionActive = teleSessionRequested;
                     try {
                         activeFacing = selectedFacing;
                         repeatingBuilder = createRepeatingRequestBuilder(true);
@@ -1809,7 +1958,12 @@ final class RoundVideoCameraController {
             boolean activeControls,
             boolean logConfiguration
     ) throws CameraAccessException {
-        CaptureRequest.Builder builder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
+        boolean tele = activeControls && teleSessionActive && telePhysicalId != null
+                && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R;
+        CaptureRequest.Builder builder = tele
+                ? device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD,
+                        Collections.singleton(telePhysicalId))
+                : device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
         builder.addTarget(cameraInputSurface);
         builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO);
         builder.set(
@@ -2002,6 +2156,7 @@ final class RoundVideoCameraController {
                     if (session != captureSession) return;
                     verifyTorchResult(request, result);
                     logActivePhysicalLens(result);
+                    logTeleResult(result);
                     logPixelfixResult(result);
                     checkThermalFrameRate();
                     Long timestampNs = result.get(CaptureResult.SENSOR_TIMESTAMP);
@@ -2174,10 +2329,15 @@ final class RoundVideoCameraController {
     private void applyZoom(@NonNull CaptureRequest.Builder builder) {
         // Zoom is applied only after dual-active ended, see applyZoomRequest().
         // pixelfix: pinch zoom starts from the chosen lens instead of from 1x
+        // pixelfix14: the pinch range always reaches past the chosen lens (it used to stop at 4x,
+        // so after the 5x button pinching did nothing): above 1x, up to 3x the chosen lens.
         float base = shownLensRatio;
+        float pinchTop = base > 1f
+                ? Math.max(maximumZoomRatio, base * PINCH_RANGE_FACTOR)
+                : Math.max(maximumZoomRatio, base);
         float ratio = dualActiveMode
                 ? 1f
-                : base + zoomProgress * (Math.max(maximumZoomRatio, base) - base);
+                : base + zoomProgress * (pinchTop - base);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             Range<Float> range = characteristics == null
                     ? null
@@ -2186,6 +2346,19 @@ final class RoundVideoCameraController {
                 ratio = clamp(ratio, range.getLower(), range.getUpper());
                 builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, ratio);
                 appliedZoomRatio = ratio;
+                if (teleSessionActive && telePhysicalId != null && teleRatio > 0f) {
+                    // the telephoto stream follows its own zoom (relative to the telephoto)
+                    float physical = ratio / teleRatio;
+                    if (teleZoomRange != null) {
+                        physical = clamp(physical, teleZoomRange.getLower(), teleZoomRange.getUpper());
+                    }
+                    try {
+                        builder.setPhysicalCameraKey(CaptureRequest.CONTROL_ZOOM_RATIO, physical,
+                                telePhysicalId);
+                    } catch (IllegalArgumentException e) {
+                        // request built before the telephoto session was adopted
+                    }
+                }
                 return;
             }
         }
@@ -2248,6 +2421,34 @@ final class RoundVideoCameraController {
      * ultrawide or telephoto). Log every change, and what the lens buttons asked for, so a 5x
      * that only crops the main lens shows up with the reason (too close or too dark).
      */
+    private int teleResultFrames;
+
+    /** pixelfix14: what the telephoto physical camera reports, 15 frames into a tele session. */
+    private void logTeleResult(@NonNull TotalCaptureResult result) {
+        if (!teleSessionActive) {
+            teleResultFrames = 0;
+            return;
+        }
+        if (++teleResultFrames != 15 || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return;
+        java.util.Map<String, TotalCaptureResult> physical = result.getPhysicalCameraTotalResults();
+        StringBuilder sb = new StringBuilder("pixelfix tele result: physicalResults=")
+                .append(physical.keySet())
+                .append(", logicalActive=")
+                .append(result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID))
+                .append(", logicalZoom=").append(result.get(CaptureResult.CONTROL_ZOOM_RATIO));
+        CaptureResult tele = telePhysicalId == null ? null : physical.get(telePhysicalId);
+        if (tele != null) {
+            Long exposureNs = tele.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+            Float focus = tele.get(CaptureResult.LENS_FOCUS_DISTANCE);
+            sb.append(", teleZoom=").append(tele.get(CaptureResult.CONTROL_ZOOM_RATIO))
+                    .append(", teleIso=").append(tele.get(CaptureResult.SENSOR_SENSITIVITY))
+                    .append(", teleExpMs=").append(exposureNs == null ? "?"
+                            : String.format(Locale.US, "%.1f", exposureNs / 1e6))
+                    .append(", teleFocusDiopters=").append(focus);
+        }
+        diagnostics.log(sb.toString());
+    }
+
     private void logActivePhysicalLens(@NonNull TotalCaptureResult result) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return;
         String id = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID);
@@ -2258,6 +2459,7 @@ final class RoundVideoCameraController {
             sb.append(", zoom=").append(result.get(CaptureResult.CONTROL_ZOOM_RATIO));
         }
         sb.append(", lensButton=").append(lensRatio);
+        if (teleSessionActive) sb.append(", teleSession=").append(telePhysicalId);
         Float focus = result.get(CaptureResult.LENS_FOCUS_DISTANCE);
         sb.append(", focusDiopters=").append(focus == null ? "?"
                 : String.format(java.util.Locale.US, "%.2f", focus));
