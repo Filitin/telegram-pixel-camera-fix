@@ -79,6 +79,7 @@ public final class InstantCameraView2 extends InstantCameraViewBase {
     private final LinearLayout buttonsLayout;
     private final FlashViews.ImageViewInvertable switchCameraButton;
     private final FlashViews.ImageViewInvertable flashButton;
+    private final RoundVideoLensButtons lensButtons; // pixelfix
     private final ImageView muteImageView;
     private final FlashViews flashViews;
     private final int[] screenPosition = new int[2];
@@ -258,6 +259,12 @@ public final class InstantCameraView2 extends InstantCameraViewBase {
         buttonsLayout.addView(flashButton, LayoutHelper.createLinear(44, 44));
         flashButton.setOnClickListener(view -> toggleFlash());
 
+        // pixelfix: 0.5 / 1 / 5 lens switch next to the camera buttons (back camera)
+        lensButtons = new RoundVideoLensButtons(context,
+                isNewDesign && resourcesProvider != null && !resourcesProvider.isDark());
+        lensButtons.setListener(this::selectLens);
+        buttonsLayout.addView(lensButtons, LayoutHelper.createLinear(LayoutHelper.WRAP_CONTENT, 44));
+
         buttonIconSize = dp(isNewDesign ? 24 : 28);
         switchCameraDrawable = new RLottieDrawable(
                 R.raw.roundcamera_flip,
@@ -389,14 +396,27 @@ public final class InstantCameraView2 extends InstantCameraViewBase {
         progressView.setProgress(0f);
         showInitialPlaceholder();
         upload = new TelegramRoundVideoUpload(currentAccount, secretChat);
-        activeOutputResolution = SharedSettings.roundVideoOutputResolution.get();
+        // pixelfix: step the 640x640 / 2.5 Mbps profile down while the phone is warm or hot
+        org.telegram.utils.recorder.round.RoundVideoThermalGuard.Level thermal =
+                org.telegram.utils.recorder.round.RoundVideoThermalGuard.currentLevel(getContext());
+        activeOutputResolution = org.telegram.utils.recorder.round.RoundVideoThermalGuard.outputFor(
+                thermal, SharedSettings.roundVideoOutputResolution.get());
+        int peakBitrate = org.telegram.utils.recorder.round.RoundVideoThermalGuard.peakBitrateFor(
+                thermal, SharedSettings.roundVideoVideoBitrate.get());
+        RoundVideoSession.FrameRate frameRate =
+                org.telegram.utils.recorder.round.RoundVideoThermalGuard.frameRateFor(
+                        thermal, SharedSettings.roundVideoFrameRate.get());
+        if (thermal != org.telegram.utils.recorder.round.RoundVideoThermalGuard.Level.NORMAL) {
+            FileLog.d("pixelfix thermal: level=" + thermal + ", output=" + activeOutputResolution
+                    + ", peakBitrate=" + peakBitrate + ", fps=" + frameRate.getValue());
+        }
         session = new RoundVideoSession.Builder(getContext(), textureView)
                 .setOutputDirectory(new File(ApplicationLoader.getFilesDirFixed(), "cache"))
                 .setInitialFacing(SharedSettings.roundVideoLastCamera.get())
                 .setOutputResolution(activeOutputResolution)
-                .setVideoBitrate(SharedSettings.roundVideoVideoBitrate.get())
+                .setVideoBitrate(peakBitrate)
                 .setCameraResolution(SharedSettings.roundVideoCameraResolution.get())
-                .setFrameRate(SharedSettings.roundVideoFrameRate.get())
+                .setFrameRate(frameRate)
                 .setCompositionEnabled(SharedSettings.roundVideoComposition.get())
                 .setAppendOnlyOutput(secretChat)
                 .setListener(sessionListener)
@@ -1002,6 +1022,18 @@ public final class InstantCameraView2 extends InstantCameraViewBase {
         }
     }
 
+    /** pixelfix: switches lens; pinch zoom then works on top of the chosen lens. */
+    private void selectLens(float ratio) {
+        if (session == null || stateInfo == null || !stateInfo.canControlCamera()) return;
+        if (zoomResetAnimator != null) zoomResetAnimator.cancel();
+        // pixelfix: no separate zoom reset, the camera glides from the pinched view to the lens
+        if (session.setLensRatio(ratio)) {
+            zoomProgress = 0f;
+            lensButtons.setSelectedRatio(ratio);
+            FileLog.d("pixelfix lens selected: " + ratio);
+        }
+    }
+
     private void toggleFlash() {
         if (session == null || stateInfo == null || capabilities == null) return;
         if (session.setFlashEnabled(!stateInfo.isFlashEnabled())) {
@@ -1043,6 +1075,9 @@ public final class InstantCameraView2 extends InstantCameraViewBase {
                 && capabilities != null
                 && capabilities.getFlashType() != RoundVideoSession.FlashType.NONE);
         updateFlashIcon();
+        if (capabilities != null) lensButtons.setRatios(capabilities.getLensRatios());
+        lensButtons.setSelectedRatio(session == null ? 1f : session.getLensRatio());
+        lensButtons.setEnabled(cameraControls);
     }
 
     private void togglePreviewMuted() {

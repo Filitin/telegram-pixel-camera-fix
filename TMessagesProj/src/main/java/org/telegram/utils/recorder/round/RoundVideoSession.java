@@ -34,6 +34,11 @@ public final class RoundVideoSession {
 
     /** Square resolution written by the video encoder. */
     public enum OutputResolution {
+        /**
+         * pixelfix: 640 x 640 output, the largest round video Telegram accepts (TDLib caps video
+         * note length at 640).
+         */
+        P640(640),
         /** 480 x 480 output. */
         P480(480),
         /** 360 x 360 output. */
@@ -55,7 +60,10 @@ public final class RoundVideoSession {
     public enum CameraResolution {
         /** Uses a source crop twice the output size. */
         HIGH,
-        /** Uses a 720 crop for 480 output or tries 540 then 480 for 360 output. */
+        /**
+         * Uses a 720 crop for 480 output, tries 540 then 480 for 360 output, and 960 for 640
+         * output (pixelfix; HIGH uses a 1080 crop for 640, the largest within the camera cap).
+         */
         MEDIUM,
         /** Prefers a source crop equal to the output size. */
         LOW
@@ -417,6 +425,7 @@ public final class RoundVideoSession {
         private final FrameRate activeFrameRate;
         private final FlashType flashType;
         private final float maximumZoomRatio;
+        private final float[] lensRatios;
 
         private CameraCapabilities(
                 CameraFacing requestedFacing,
@@ -426,8 +435,10 @@ public final class RoundVideoSession {
                 FrameRate requestedFrameRate,
                 FrameRate activeFrameRate,
                 FlashType flashType,
-                float maximumZoomRatio
+                float maximumZoomRatio,
+                float[] lensRatios
         ) {
+            this.lensRatios = lensRatios;
             this.requestedFacing = requestedFacing;
             this.activeFacing = activeFacing;
             this.requestedResolution = requestedResolution;
@@ -464,6 +475,9 @@ public final class RoundVideoSession {
 
         /** Returns whether the configured camera supports zoom. */
         public boolean isZoomSupported() { return maximumZoomRatio > 1f; }
+
+        /** pixelfix: lens choices as zoom ratios, e.g. {0.5, 1, 5}; {1} when there is no choice. */
+        public @NonNull float[] getLensRatios() { return lensRatios.clone(); }
     }
 
     /** Immutable description of the completed output file. */
@@ -504,7 +518,7 @@ public final class RoundVideoSession {
         public @NonNull FrameRate getFrameRate() { return frameRate; }
     }
 
-    private static final long DEFAULT_MAXIMUM_DURATION_MS = 60_000L;
+    static final long DEFAULT_MAXIMUM_DURATION_MS = 60_000L; // pixelfix: read by RoundVideoSizeGuard
     private static final long MINIMUM_TRIM_DURATION_MS = 800L;
     private static final long PREVIEW_PROGRESS_DELAY_MS = 33L;
 
@@ -540,6 +554,8 @@ public final class RoundVideoSession {
     private FrameRate activeFrameRate;
     private FlashType flashType = FlashType.NONE;
     private float maximumZoomRatio = 1f;
+    private float[] lensRatios = {1f}; // pixelfix
+    private float lensRatio = 1f; // pixelfix
     private float zoomProgress;
     private boolean flashEnabled;
     private boolean screenFlashEnabled;
@@ -750,6 +766,7 @@ public final class RoundVideoSession {
         diagnostics.log("camera facing requested: " + requestedFacing + " -> " + facing
                 + ", state=" + state);
         requestedFacing = facing;
+        lensRatio = 1f; // pixelfix: the controller also resets the lens on a switch
         if (state == State.RECORDING || state == State.STARTING) {
             disableCameraEffects();
             cameraSwitching = cameraController.setCameraFacing(facing);
@@ -757,6 +774,25 @@ public final class RoundVideoSession {
         notifyCapabilities();
         notifyState();
         return true;
+    }
+
+    /**
+     * pixelfix: chooses the lens by zoom ratio (one of {@link CameraCapabilities#getLensRatios()}).
+     * Kept across pause and resume; a camera switch goes back to 1.
+     */
+    @MainThread
+    public boolean setLensRatio(float ratio) {
+        requireMainThread();
+        if (state != State.RECORDING || cameraSwitching) return false;
+        lensRatio = ratio;
+        zoomProgress = 0f; // the lens glide takes over any pinch zoom smoothly
+        return cameraController.setLensRatio(ratio);
+    }
+
+    /** pixelfix: the lens chosen with {@link #setLensRatio(float)}, 1 by default. */
+    @MainThread
+    public float getLensRatio() {
+        return lensRatio;
     }
 
     /** Applies normalized camera zoom in the inclusive range from zero to one. */
@@ -966,6 +1002,7 @@ public final class RoundVideoSession {
         activeCameraResolution = info.cameraResolution;
         activeFrameRate = info.frameRate;
         maximumZoomRatio = info.maximumZoomRatio;
+        lensRatios = info.lensRatios == null ? new float[]{1f} : info.lensRatios;
         flashType = info.facing == CameraFacing.FRONT
                 ? screenFlashController == null ? FlashType.NONE : FlashType.SCREEN
                 : info.torchAvailable ? FlashType.TORCH : FlashType.NONE;
@@ -975,6 +1012,7 @@ public final class RoundVideoSession {
                 + ", recording=" + info.recordingSize
                 + ", fps=" + info.frameRate.getValue()
                 + ", maxZoom=" + maximumZoomRatio
+                + ", lenses=" + java.util.Arrays.toString(lensRatios)
                 + ", flash=" + flashType
                 + ", switch=" + cameraSwitch);
         if (cameraSwitch || cameraSwitching) {
@@ -1451,7 +1489,8 @@ public final class RoundVideoSession {
                 requestedFrameRate,
                 activeFrameRate,
                 flashType,
-                maximumZoomRatio
+                maximumZoomRatio,
+                lensRatios
         ));
     }
 

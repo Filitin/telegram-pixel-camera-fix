@@ -43,6 +43,8 @@ final class RoundVideoOverlayRenderer {
     private static final int TEXTURE_SWITCH_NEW_BLUR = 7;
     private static final int TEXTURE_BLUR_WORK = 8;
     private static final int TEXTURE_SWITCH_NEW_BLUR_TEMP = 9;
+    private static final int TEXTURE_DENOISE_A = 10; // pixelfix: denoise history ping-pong
+    private static final int TEXTURE_DENOISE_B = 11;
 
     private static final int FRAME_BUFFER_SWITCH_OLD = 2;
     private static final int FRAME_BUFFER_SWITCH_OLD_MIP = 3;
@@ -50,6 +52,19 @@ final class RoundVideoOverlayRenderer {
     private static final int FRAME_BUFFER_SWITCH_NEW_BLUR = 5;
     private static final int FRAME_BUFFER_BLUR_WORK = 6;
     private static final int FRAME_BUFFER_SWITCH_NEW_BLUR_TEMP = 7;
+    private static final int FRAME_BUFFER_DENOISE_A = 8;
+    private static final int FRAME_BUFFER_DENOISE_B = 9;
+
+    /** pixelfix: a gap longer than this between frames starts the denoise history again. */
+    private static final long DENOISE_RESET_NS = 150_000_000L;
+    private static final double DENOISE_REFERENCE_FRAME_NS = 1_000_000_000.0 / 30.0;
+    private static final int GL_HALF_FLOAT_OES = 0x8D61;
+
+    /**
+     * pixelfix: sensor ISO of the latest camera frame, written by RoundVideoCameraController on
+     * the camera thread. The denoiser scales its noise estimate with it; 0 means unknown.
+     */
+    static volatile int sensorIso;
 
     private static final int VERTEX_NORMAL = 0;
     private static final int VERTEX_WATERMARK = 12;
@@ -78,6 +93,9 @@ final class RoundVideoOverlayRenderer {
             "texture2D(sTexture, vTextureCoord).a);\n" +
             "}\n";
 
+    // pixelfix: replaced by graded() with a pfGrade(vec3) colour function before compiling
+    private static final String PF_GRADE_TOKEN = "//PF_GRADE\n";
+
     private static final String MIX_FRAGMENT_SHADER =
             "#extension GL_OES_EGL_image_external : require\n" +
             "precision mediump float;\n" +
@@ -86,12 +104,56 @@ final class RoundVideoOverlayRenderer {
             "uniform samplerExternalOES sTexture;\n" +
             "uniform sampler2D bTexture;\n" +
             "uniform sampler2D mTexture;\n" +
+            PF_GRADE_TOKEN +
             "void main() {\n" +
-            "    vec3 sharp = texture2D(sTexture, vTextureCoord).rgb;\n" +
+            "    vec3 sharp = pfGrade(pfCamera(vTextureCoord));\n" +
             "    vec3 blurred = texture2D(bTexture, vScreenTextureCoord).rgb * 0.25;\n" +
             "    float mask = texture2D(mTexture, vScreenTextureCoord).a;\n" +
             "    gl_FragColor = vec4(mix(blurred, sharp, mask), 1.0);\n" +
             "}\n";
+
+    /**
+     * pixelfix: injects two helpers into a camera shader.
+     * pfGrade: colour temperature and tint shift, done in linear light with a Bradford chromatic
+     * adaptation matrix from RoundVideoWhiteBalance (SharedSettings temperature / tint; skipped
+     * entirely when both are neutral), then an S-curve that adds contrast without clipping: black
+     * and white stay put (SharedSettings.roundVideoContrast).
+     * pfCamera: samples the camera frame with a gentle 5-tap softening that takes the edge off the
+     * camera's own sharpening (SharedSettings.roundVideoSoftness, 0..100). The tap distance comes
+     * from the pfStepX / pfStepY uniforms; left at 0 they make it a plain sample.
+     * Both are read when the renderer is created, so a change applies from the next recording.
+     */
+    private static String graded(String shader) {
+        float[] wb = RoundVideoWhiteBalance.gradeMatrix(
+                org.telegram.utils.settings.SharedSettings.getRoundVideoTemperature(),
+                org.telegram.utils.settings.SharedSettings.roundVideoTint.get());
+        float soft = Math.max(0, Math.min(100,
+                org.telegram.utils.settings.SharedSettings.roundVideoSoftness.get())) / 100f;
+        float contrast = Math.max(0, Math.min(100,
+                org.telegram.utils.settings.SharedSettings.roundVideoContrast.get())) / 100f;
+        String whiteBalance = wb == null
+                ? "    c = clamp(c, 0.0, 1.0);\n"
+                : String.format(java.util.Locale.US,
+                        "    c = pow(max(c, vec3(0.0)), vec3(2.2));\n" +
+                        "    c = mat3(%.5f, %.5f, %.5f, %.5f, %.5f, %.5f, %.5f, %.5f, %.5f) * c;\n" +
+                        "    c = pow(clamp(c, 0.0, 1.0), vec3(0.4545));\n",
+                        wb[0], wb[1], wb[2], wb[3], wb[4], wb[5], wb[6], wb[7], wb[8]);
+        String fn = "uniform vec2 pfStepX;\n" +
+                "uniform vec2 pfStepY;\n" +
+                "vec3 pfGrade(vec3 c) {\n" +
+                whiteBalance +
+                String.format(java.util.Locale.US,
+                        "    return mix(c, c * c * (3.0 - 2.0 * c), %.4f);\n", contrast) +
+                "}\n" +
+                "vec3 pfCamera(vec2 uv) {\n" +
+                "    vec3 c = texture2D(sTexture, uv).rgb;\n" +
+                "    vec3 n = texture2D(sTexture, uv + pfStepX).rgb + texture2D(sTexture, uv - pfStepX).rgb\n" +
+                "           + texture2D(sTexture, uv + pfStepY).rgb + texture2D(sTexture, uv - pfStepY).rgb;\n" +
+                String.format(java.util.Locale.US,
+                        "    return mix(c, c * 0.5 + n * 0.125, %.4f);\n", soft) +
+                "}\n";
+        return shader.replace(PF_GRADE_TOKEN, fn);
+    }
 
     private static final String CAMERA_VERTEX_SHADER =
             "uniform mat4 uTextureMatrix;\n" +
@@ -110,9 +172,141 @@ final class RoundVideoOverlayRenderer {
             "precision mediump float;\n" +
             "varying vec2 vTextureCoord;\n" +
             "uniform samplerExternalOES sTexture;\n" +
+            PF_GRADE_TOKEN +
             "void main() {\n" +
-            "    gl_FragColor = texture2D(sTexture, vTextureCoord);\n" +
+            "    gl_FragColor = vec4(pfGrade(pfCamera(vTextureCoord)), 1.0);\n" +
             "}\n";
+
+    /*
+     * pixelfix video denoise, two passes per frame at output resolution.
+     *
+     * 1. Temporal (camera -> history texture). Recursive average of the new frame with the
+     *    previous result, done in YCoCg so luma and chroma can be treated differently:
+     *    - motion is judged by comparing history with the 3x3 mean of the new frame, whose noise
+     *      is three times lower than a single pixel's, so noise is not mistaken for motion;
+     *    - history is clipped to the new frame's local colour box (mean +- spread), which stops
+     *      ghost trails where something moved;
+     *    - chroma keeps more history than luma: colour blotches are the ugliest low-light noise
+     *      and colour smearing is the least visible artefact;
+     *    - alpha carries how much noise is left (variance ratio, 1 = untouched frame).
+     * 2. Output (history -> screen). Edge-preserving bilateral filter: luma 3x3, chroma a wider
+     *    3x3 at 2 px guided by luma. Its range follows the leftover noise from alpha, so still
+     *    areas that the temporal pass already cleaned keep their detail, and moving areas, where
+     *    the temporal pass could not help, get more spatial smoothing. Then the warm grade.
+     * History holds the temporal result only, so spatial smoothing never piles up over time.
+     */
+    private static final String DENOISE_PRECISION =
+            "#ifdef GL_FRAGMENT_PRECISION_HIGH\n" +
+            "precision highp float;\n" +
+            "#else\n" +
+            "precision mediump float;\n" +
+            "#endif\n";
+
+    private static final String DENOISE_COLOR_FUNCTIONS =
+            "vec3 dnYcc(vec3 c) {\n" +
+            "    return vec3(dot(c, vec3(0.25, 0.5, 0.25)), 0.5 * (c.r - c.b),\n" +
+            "            dot(c, vec3(-0.25, 0.5, -0.25)));\n" +
+            "}\n" +
+            "vec3 dnRgb(vec3 y) {\n" +
+            "    float t = y.x - y.z;\n" +
+            "    return vec3(t + y.y, y.x + y.z, t - y.y);\n" +
+            "}\n";
+
+    private static final String DENOISE_TEMPORAL_FRAGMENT_SHADER =
+            "#extension GL_OES_EGL_image_external : require\n" +
+            DENOISE_PRECISION +
+            "varying vec2 vTextureCoord;\n" +
+            "varying vec2 vScreenTextureCoord;\n" +
+            "uniform samplerExternalOES sTexture;\n" +
+            "uniform sampler2D hTexture;\n" +
+            "uniform vec2 dnStepX;\n" +
+            "uniform vec2 dnStepY;\n" +
+            "uniform float dnMaxWeight;\n" +
+            "uniform float dnSigma;\n" +
+            "uniform float dnSoft;\n" +
+            DENOISE_COLOR_FUNCTIONS +
+            "vec3 dnTap(vec2 offset) {\n" +
+            "    return dnYcc(texture2D(sTexture, vTextureCoord + offset).rgb);\n" +
+            "}\n" +
+            "void main() {\n" +
+            "    vec3 c = dnTap(vec2(0.0));\n" +
+            "    vec3 l = dnTap(-dnStepX);\n" +
+            "    vec3 r = dnTap(dnStepX);\n" +
+            "    vec3 d = dnTap(-dnStepY);\n" +
+            "    vec3 u = dnTap(dnStepY);\n" +
+            "    vec3 ld = dnTap(-dnStepX - dnStepY);\n" +
+            "    vec3 rd = dnTap(dnStepX - dnStepY);\n" +
+            "    vec3 lu = dnTap(dnStepY - dnStepX);\n" +
+            "    vec3 ru = dnTap(dnStepX + dnStepY);\n" +
+            "    vec3 plus = l + r + d + u;\n" +
+            "    vec3 mean = (c + plus + ld + rd + lu + ru) / 9.0;\n" +
+            "    vec3 sq = c * c + l * l + r * r + d * d + u * u\n" +
+            "            + ld * ld + rd * rd + lu * lu + ru * ru;\n" +
+            "    vec3 spread = sqrt(max(sq / 9.0 - mean * mean, vec3(0.0)));\n" +
+            "    vec3 current = mix(c, c * 0.5 + plus * 0.125, dnSoft);\n" +
+            "    vec4 stored = texture2D(hTexture, vScreenTextureCoord);\n" +
+            "    vec3 history = dnYcc(stored.rgb);\n" +
+            "    vec3 box = max(spread * 1.25, vec3(dnSigma * 1.5, dnSigma, dnSigma));\n" +
+            "    vec3 clipped = clamp(history, mean - box, mean + box);\n" +
+            "    float tolerance = dnSigma * 0.9 + spread.x * 0.3;\n" +
+            "    float still = 1.0 - smoothstep(tolerance, tolerance * 3.0,\n" +
+            "            abs(history.x - mean.x));\n" +
+            "    float wY = dnMaxWeight * still;\n" +
+            "    float wC = dnMaxWeight * mix(still, 1.0, 0.35);\n" +
+            "    vec3 result = vec3(mix(current.x, clipped.x, wY),\n" +
+            "            mix(current.yz, clipped.yz, wC));\n" +
+            "    float residual = (1.0 - wY) * (1.0 - wY) + wY * wY * stored.a;\n" +
+            "    gl_FragColor = vec4(clamp(dnRgb(result), 0.0, 1.0), clamp(residual, 0.0, 1.0));\n" +
+            "}\n";
+
+    private static String createDenoiseOutputFragmentShader(boolean mix) {
+        return DENOISE_PRECISION +
+                "varying vec2 vTextureCoord;\n" +
+                "uniform sampler2D sTexture;\n" +
+                (mix ? "uniform sampler2D bTexture;\nuniform sampler2D mTexture;\n" : "") +
+                "uniform vec2 dnTexel;\n" +
+                "uniform float dnSigma;\n" +
+                "uniform float dnSpatial;\n" +
+                PF_GRADE_TOKEN +
+                DENOISE_COLOR_FUNCTIONS +
+                "void main() {\n" +
+                "    vec4 centre = texture2D(sTexture, vTextureCoord);\n" +
+                "    vec3 c = dnYcc(centre.rgb);\n" +
+                "    float range = max(dnSigma * 2.0 * sqrt(centre.a), 0.002);\n" +
+                "    float lumaK = 0.5 / (range * range);\n" +
+                "    float guideK = 0.5 / (4.0 * range * range);\n" +
+                "    float chromaK = 0.5 / (9.0 * range * range);\n" +
+                "    float lumaSum = 0.0;\n" +
+                "    float lumaWeight = 0.0;\n" +
+                "    vec2 chromaSum = vec2(0.0);\n" +
+                "    float chromaWeight = 0.0;\n" +
+                "    for (int j = -1; j <= 1; j++) {\n" +
+                "        for (int i = -1; i <= 1; i++) {\n" +
+                "            vec2 o = vec2(float(i), float(j));\n" +
+                "            vec3 s = dnYcc(texture2D(sTexture, vTextureCoord + o * dnTexel).rgb);\n" +
+                "            float dy = s.x - c.x;\n" +
+                "            float w = exp(-0.5 * dot(o, o) - dy * dy * lumaK);\n" +
+                "            lumaSum += s.x * w;\n" +
+                "            lumaWeight += w;\n" +
+                "            vec3 t = dnYcc(texture2D(sTexture,\n" +
+                "                    vTextureCoord + o * dnTexel * 2.0).rgb);\n" +
+                "            float ty = t.x - c.x;\n" +
+                "            vec2 tc = t.yz - c.yz;\n" +
+                "            float wc = exp(-ty * ty * guideK - dot(tc, tc) * chromaK);\n" +
+                "            chromaSum += t.yz * wc;\n" +
+                "            chromaWeight += wc;\n" +
+                "        }\n" +
+                "    }\n" +
+                "    float y = mix(c.x, lumaSum / lumaWeight, dnSpatial);\n" +
+                "    vec2 cc = mix(c.yz, chromaSum / chromaWeight, min(1.0, dnSpatial * 1.25));\n" +
+                "    vec3 colour = pfGrade(clamp(dnRgb(vec3(y, cc)), 0.0, 1.0));\n" +
+                (mix
+                        ? "    vec3 blurred = texture2D(bTexture, vTextureCoord).rgb * 0.25;\n" +
+                          "    float mask = texture2D(mTexture, vTextureCoord).a;\n" +
+                          "    gl_FragColor = vec4(mix(blurred, colour, mask), 1.0);\n"
+                        : "    gl_FragColor = vec4(colour, 1.0);\n") +
+                "}\n";
+    }
 
     private static final String COPY_FRAGMENT_SHADER =
             "precision mediump float;\n" +
@@ -132,6 +326,7 @@ final class RoundVideoOverlayRenderer {
             "uniform vec2 sampleStepX;\n" +
             "uniform vec2 sampleStepY;\n" +
             "uniform float historyWeight;\n" +
+            PF_GRADE_TOKEN +
             "void main() {\n" +
             "    vec3 current = texture2D(sTexture, vTextureCoord).rgb * 0.25;\n" +
             "    current += (texture2D(sTexture, vTextureCoord + sampleStepX).rgb\n" +
@@ -146,7 +341,7 @@ final class RoundVideoOverlayRenderer {
             "    float difference = dot(abs(current - history), vec3(0.333333));\n" +
             "    float motion = smoothstep(0.035, 0.18, difference);\n" +
             "    float weight = mix(historyWeight, historyWeight * 0.65, motion);\n" +
-            "    gl_FragColor = vec4(mix(current, history, weight), 1.0);\n" +
+            "    gl_FragColor = vec4(mix(pfGrade(current), history, weight), 1.0);\n" +
             "}\n";
 
     private static final String TRANSITION_FRAGMENT_SHADER =
@@ -263,8 +458,25 @@ final class RoundVideoOverlayRenderer {
      * display rotation on top of it, exactly like a TextureView preview transform would be.
      */
     private int displayRotation;
-    private final int[] frameBuffers = new int[8];
-    private final int[] textures = new int[10];
+    private final int[] frameBuffers = new int[10];
+    private final int[] textures = new int[12];
+
+    // pixelfix video denoise state; see DENOISE_TEMPORAL_FRAGMENT_SHADER
+    private final float denoiseStrength;
+    private final float denoiseSoftness;
+    private DenoiseTemporalProgram denoiseTemporalProgram;
+    private DenoiseOutputProgram denoiseOutputProgram;
+    private DenoiseOutputProgram denoiseMixProgram;
+    private boolean denoiseEnabled;
+    private boolean denoiseHalfFloat;
+    private String denoiseStatus = "off";
+    private int denoiseReadTexture = TEXTURE_DENOISE_A;
+    private int denoiseWriteTexture = TEXTURE_DENOISE_B;
+    private boolean denoiseHistoryValid;
+    private boolean denoiseFresh;
+    private long denoiseLastFrameNs;
+    private float denoiseIso;
+    private float denoiseSigma;
 
     private int logoFrame;
     private int historyReadTexture = TEXTURE_BLUR;
@@ -288,7 +500,7 @@ final class RoundVideoOverlayRenderer {
         this.sourceCropSize = sourceCropSize;
         this.compositionEnabled = compositionEnabled;
         explicitTextureLod = supportsExplicitTextureLod();
-        cameraProgram = new CameraProgram(CAMERA_FRAGMENT_SHADER);
+        cameraProgram = new CameraProgram(graded(CAMERA_FRAGMENT_SHADER));
         copyProgram = new Program(
                 TEXTURE_VERTEX_SHADER,
                 COPY_FRAGMENT_SHADER
@@ -363,6 +575,13 @@ final class RoundVideoOverlayRenderer {
                 FRAME_BUFFER_SWITCH_NEW_BLUR_TEMP,
                 TEXTURE_SWITCH_NEW_BLUR_TEMP
         );
+        denoiseStrength = Math.max(0, Math.min(100,
+                org.telegram.utils.settings.SharedSettings.roundVideoDenoise.get())) / 100f;
+        denoiseSoftness = Math.max(0, Math.min(100,
+                org.telegram.utils.settings.SharedSettings.roundVideoSoftness.get())) / 100f;
+        if (denoiseStrength > 0f) {
+            setUpDenoise();
+        }
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
         vertexBuffer = createBuffer(vertexData);
         textureBuffer = createBuffer(textureData);
@@ -378,6 +597,10 @@ final class RoundVideoOverlayRenderer {
             int outputHeight
     ) {
         GLES20.glDisable(GLES20.GL_BLEND);
+        if (denoiseEnabled) {
+            renderDenoiseTemporal(cameraTexture, textureMatrix, frameTimeNs);
+            denoiseFresh = true;
+        }
         if (compositionEnabled) {
             renderTemporalBackground(
                     cameraTexture,
@@ -391,7 +614,13 @@ final class RoundVideoOverlayRenderer {
             historyWriteTexture = previousReadTexture;
             historyValid = true;
             lastHistoryFrameNs = frameTimeNs;
-            renderMix(cameraTexture, textureMatrix, historyReadTexture, outputWidth, outputHeight);
+            if (denoiseEnabled && denoiseMixProgram != null) {
+                renderDenoiseOutput(denoiseMixProgram, historyReadTexture, outputWidth, outputHeight);
+            } else {
+                renderMix(cameraTexture, textureMatrix, historyReadTexture, outputWidth, outputHeight);
+            }
+        } else if (denoiseEnabled) {
+            renderDenoiseOutput(denoiseOutputProgram, -1, outputWidth, outputHeight);
         } else {
             renderRawCameraToOutput(cameraTexture, textureMatrix, outputWidth, outputHeight);
         }
@@ -405,6 +634,20 @@ final class RoundVideoOverlayRenderer {
             int outputHeight
     ) {
         GLES20.glDisable(GLES20.GL_BLEND);
+        if (denoiseEnabled) {
+            // pixelfix: show the same denoised picture that is recorded; before recording starts
+            // only the preview runs, so it advances the denoise history itself
+            if (!denoiseFresh) {
+                renderDenoiseTemporal(
+                        cameraTexture,
+                        textureMatrix,
+                        android.os.SystemClock.elapsedRealtimeNanos()
+                );
+            }
+            denoiseFresh = false;
+            renderDenoiseOutput(denoiseOutputProgram, -1, outputWidth, outputHeight);
+            return;
+        }
         renderRawCameraToOutput(cameraTexture, textureMatrix, outputWidth, outputHeight);
     }
 
@@ -414,6 +657,15 @@ final class RoundVideoOverlayRenderer {
         updateCameraTextureBuffers();
         historyValid = false;
         lastHistoryFrameNs = 0;
+        denoiseHistoryValid = false;
+    }
+
+    /** pixelfix: one line for the diagnostics log describing the denoiser set-up. */
+    @NonNull
+    String describeDenoise() {
+        return "pixelfix denoise: " + denoiseStatus
+                + ", strength=" + Math.round(denoiseStrength * 100)
+                + ", halfFloat=" + denoiseHalfFloat;
     }
 
     void captureSwitchFrame(
@@ -518,10 +770,12 @@ final class RoundVideoOverlayRenderer {
             historyValid = true;
             lastHistoryFrameNs = frameTimeNs;
         }
+        denoiseHistoryValid = false;
         switchNewFrameCaptured = false;
     }
 
     void release() {
+        releaseDenoisePrograms();
         cameraProgram.release();
         copyProgram.release();
         if (temporalProgram != null) temporalProgram.release();
@@ -532,6 +786,181 @@ final class RoundVideoOverlayRenderer {
         if (watermarkProgram != null) watermarkProgram.release();
         GLES20.glDeleteTextures(textures.length, textures, 0);
         GLES20.glDeleteFramebuffers(frameBuffers.length, frameBuffers, 0);
+    }
+
+    /**
+     * pixelfix: compiles the denoise shaders and creates the history textures. Any failure turns
+     * the denoiser off for this recording instead of breaking it.
+     */
+    private void setUpDenoise() {
+        try {
+            denoiseTemporalProgram = new DenoiseTemporalProgram();
+            denoiseOutputProgram = new DenoiseOutputProgram(false);
+            denoiseMixProgram = compositionEnabled ? new DenoiseOutputProgram(true) : null;
+        } catch (RuntimeException e) {
+            releaseDenoisePrograms();
+            denoiseStatus = "shader error " + e.getMessage();
+            return;
+        }
+        String extensions = GLES20.glGetString(GLES20.GL_EXTENSIONS);
+        if (extensions == null) extensions = "";
+        boolean halfFloat = extensions.contains("GL_OES_texture_half_float")
+                && extensions.contains("GL_EXT_color_buffer_half_float");
+        boolean halfFloatLinear = extensions.contains("GL_OES_texture_half_float_linear");
+        // 16-bit history avoids the "stuck" values an 8-bit recursive average gets when each
+        // frame would move it by less than one step
+        if (halfFloat && createDenoiseTargets(true, halfFloatLinear)) {
+            denoiseHalfFloat = true;
+        } else if (!createDenoiseTargets(false, true)) {
+            releaseDenoisePrograms();
+            denoiseStatus = "no render target";
+            return;
+        }
+        denoiseEnabled = true;
+        denoiseStatus = "on";
+    }
+
+    private boolean createDenoiseTargets(boolean halfFloat, boolean linear) {
+        clearGlErrors();
+        int filter = linear ? GLES20.GL_LINEAR : GLES20.GL_NEAREST;
+        int[] targets = {TEXTURE_DENOISE_A, TEXTURE_DENOISE_B};
+        for (int texture : targets) {
+            configureTexture(texture, filter);
+            GLES20.glTexImage2D(
+                    GLES20.GL_TEXTURE_2D,
+                    0,
+                    GLES20.GL_RGBA,
+                    outputSize,
+                    outputSize,
+                    0,
+                    GLES20.GL_RGBA,
+                    halfFloat ? GL_HALF_FLOAT_OES : GLES20.GL_UNSIGNED_BYTE,
+                    null
+            );
+            if (GLES20.glGetError() != GLES20.GL_NO_ERROR) return false;
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, frameBuffers[denoiseFrameBuffer(texture)]);
+            attach(texture);
+            if (GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)
+                    != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+                clearGlErrors();
+                return false;
+            }
+            // alpha 1 = "full noise left" for the first frame
+            GLES20.glClearColor(0f, 0f, 0f, 1f);
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
+        }
+        return true;
+    }
+
+    private static void clearGlErrors() {
+        for (int i = 0; i < 8 && GLES20.glGetError() != GLES20.GL_NO_ERROR; i++) {
+            // drain
+        }
+    }
+
+    private static int denoiseFrameBuffer(int texture) {
+        return texture == TEXTURE_DENOISE_A ? FRAME_BUFFER_DENOISE_A : FRAME_BUFFER_DENOISE_B;
+    }
+
+    private void releaseDenoisePrograms() {
+        if (denoiseTemporalProgram != null) denoiseTemporalProgram.release();
+        if (denoiseOutputProgram != null) denoiseOutputProgram.release();
+        if (denoiseMixProgram != null) denoiseMixProgram.release();
+        denoiseTemporalProgram = null;
+        denoiseOutputProgram = null;
+        denoiseMixProgram = null;
+        denoiseEnabled = false;
+    }
+
+    /**
+     * pixelfix: how much of the previous result each new frame keeps where nothing moves. Set per
+     * 1/30 s and converted to the real frame gap, so 60 fps averages twice as many frames over
+     * the same time instead of smearing motion twice as long.
+     */
+    private float getDenoiseWeight(long frameTimeNs) {
+        if (!denoiseHistoryValid || denoiseLastFrameNs == 0) return 0f;
+        long deltaNs = frameTimeNs - denoiseLastFrameNs;
+        if (deltaNs <= 0 || deltaNs > DENOISE_RESET_NS) return 0f;
+        double keepPer30Fps = 0.45 + 0.4 * denoiseStrength;
+        return (float) Math.min(0.9, Math.pow(keepPer30Fps, deltaNs / DENOISE_REFERENCE_FRAME_NS));
+    }
+
+    /**
+     * pixelfix: expected noise (standard deviation, 0..1 scale) in the camera's processed output.
+     * Grows with the square root of ISO like shot noise; smoothed so exposure changes do not make
+     * the filter pump. Roughly 3/255 at ISO 100 and 8/255 at ISO 800 for the default strength.
+     */
+    private float updateDenoiseSigma() {
+        int iso = sensorIso;
+        if (iso <= 0) iso = 400;
+        if (denoiseIso <= 0f) {
+            denoiseIso = iso;
+        } else {
+            denoiseIso += (iso - denoiseIso) * 0.1f;
+        }
+        denoiseSigma = (0.0025f + 0.0009f * (float) Math.sqrt(denoiseIso))
+                * (0.5f + denoiseStrength);
+        return denoiseSigma;
+    }
+
+    private void renderDenoiseTemporal(
+            int cameraTexture,
+            float[] textureMatrix,
+            long frameTimeNs
+    ) {
+        DenoiseTemporalProgram program = denoiseTemporalProgram;
+        float weight = getDenoiseWeight(frameTimeNs);
+        float sigma = updateDenoiseSigma();
+        GLES20.glBindFramebuffer(
+                GLES20.GL_FRAMEBUFFER,
+                frameBuffers[denoiseFrameBuffer(denoiseWriteTexture)]
+        );
+        GLES20.glViewport(0, 0, outputSize, outputSize);
+        bindCameraProgram(program, textureMatrix);
+        bindExternalTexture(0, cameraTexture);
+        bindTexture(1, denoiseReadTexture);
+        setCameraSampleSteps(program.stepXHandle, program.stepYHandle, textureMatrix, 1f);
+        GLES20.glUniform1f(program.maxWeightHandle, weight);
+        GLES20.glUniform1f(program.sigmaHandle, sigma);
+        GLES20.glUniform1f(program.softHandle, denoiseSoftness);
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+        int previousRead = denoiseReadTexture;
+        denoiseReadTexture = denoiseWriteTexture;
+        denoiseWriteTexture = previousRead;
+        denoiseHistoryValid = true;
+        denoiseLastFrameNs = frameTimeNs;
+    }
+
+    private void renderDenoiseOutput(
+            DenoiseOutputProgram program,
+            int backgroundTexture,
+            int outputWidth,
+            int outputHeight
+    ) {
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0);
+        GLES20.glViewport(0, 0, outputWidth, outputHeight);
+        bindProgram(program, TEXTURE_NORMAL);
+        bindTexture(0, denoiseReadTexture);
+        if (backgroundTexture >= 0) {
+            bindTexture(1, backgroundTexture);
+            bindTexture(2, TEXTURE_MASK);
+        }
+        GLES20.glUniform2f(program.texelHandle, 1f / outputSize, 1f / outputSize);
+        GLES20.glUniform1f(program.sigmaHandle, denoiseSigma);
+        GLES20.glUniform1f(program.spatialHandle, Math.min(1f, 0.35f + 0.75f * denoiseStrength));
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
+    }
+
+    /** Sets two uniforms to {@code scale} output pixels along x and y, in camera texture space. */
+    private void setCameraSampleSteps(int handleX, int handleY, float[] textureMatrix, float scale) {
+        boolean swapAxes = swapsTextureAxes(textureMatrix);
+        int cropSize = getCropSize();
+        float textureWidth = swapAxes ? inputSize.getHeight() : inputSize.getWidth();
+        float textureHeight = swapAxes ? inputSize.getWidth() : inputSize.getHeight();
+        float stepU = cropSize / textureWidth / outputSize * scale;
+        float stepV = cropSize / textureHeight / outputSize * scale;
+        GLES20.glUniform2f(handleX, textureMatrix[0] * stepU, textureMatrix[1] * stepU);
+        GLES20.glUniform2f(handleY, textureMatrix[4] * stepV, textureMatrix[5] * stepV);
     }
 
     private void renderTemporalBackground(
@@ -810,6 +1239,10 @@ final class RoundVideoOverlayRenderer {
                 selectedTextureBuffer
         );
         GLES20.glUniformMatrix4fv(program.textureMatrixHandle, 1, false, textureMatrix, 0);
+        // pixelfix: softening taps at 0.75 output pixels, in camera texture space
+        if (program.pfStepXHandle >= 0 || program.pfStepYHandle >= 0) {
+            setCameraSampleSteps(program.pfStepXHandle, program.pfStepYHandle, textureMatrix, 0.75f);
+        }
     }
 
     private void bindProgram(Program program, int textureOffset, int vertexOffset) {
@@ -1306,10 +1739,14 @@ final class RoundVideoOverlayRenderer {
 
     private static class CameraProgram extends Program {
         final int textureMatrixHandle;
+        final int pfStepXHandle;
+        final int pfStepYHandle;
 
         CameraProgram(String fragmentShaderSource) {
             super(CAMERA_VERTEX_SHADER, fragmentShaderSource);
             textureMatrixHandle = GLES20.glGetUniformLocation(program, "uTextureMatrix");
+            pfStepXHandle = GLES20.glGetUniformLocation(program, "pfStepX");
+            pfStepYHandle = GLES20.glGetUniformLocation(program, "pfStepY");
         }
     }
 
@@ -1320,7 +1757,7 @@ final class RoundVideoOverlayRenderer {
         final int historyWeightHandle;
 
         TemporalProgram() {
-            super(TEMPORAL_FRAGMENT_SHADER);
+            super(graded(TEMPORAL_FRAGMENT_SHADER));
             historyTextureHandle = GLES20.glGetUniformLocation(program, "hTexture");
             sampleStepXHandle = GLES20.glGetUniformLocation(program, "sampleStepX");
             sampleStepYHandle = GLES20.glGetUniformLocation(program, "sampleStepY");
@@ -1330,12 +1767,49 @@ final class RoundVideoOverlayRenderer {
         }
     }
 
+    private static final class DenoiseTemporalProgram extends CameraProgram {
+        final int stepXHandle;
+        final int stepYHandle;
+        final int maxWeightHandle;
+        final int sigmaHandle;
+        final int softHandle;
+
+        DenoiseTemporalProgram() {
+            super(DENOISE_TEMPORAL_FRAGMENT_SHADER);
+            stepXHandle = GLES20.glGetUniformLocation(program, "dnStepX");
+            stepYHandle = GLES20.glGetUniformLocation(program, "dnStepY");
+            maxWeightHandle = GLES20.glGetUniformLocation(program, "dnMaxWeight");
+            sigmaHandle = GLES20.glGetUniformLocation(program, "dnSigma");
+            softHandle = GLES20.glGetUniformLocation(program, "dnSoft");
+            GLES20.glUseProgram(program);
+            GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "hTexture"), 1);
+        }
+    }
+
+    private static final class DenoiseOutputProgram extends Program {
+        final int texelHandle;
+        final int sigmaHandle;
+        final int spatialHandle;
+
+        DenoiseOutputProgram(boolean mix) {
+            super(TEXTURE_VERTEX_SHADER, graded(createDenoiseOutputFragmentShader(mix)));
+            texelHandle = GLES20.glGetUniformLocation(program, "dnTexel");
+            sigmaHandle = GLES20.glGetUniformLocation(program, "dnSigma");
+            spatialHandle = GLES20.glGetUniformLocation(program, "dnSpatial");
+            if (mix) {
+                GLES20.glUseProgram(program);
+                GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "bTexture"), 1);
+                GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "mTexture"), 2);
+            }
+        }
+    }
+
     private static class MixProgram extends CameraProgram {
         final int blurredTextureHandle;
         final int maskTextureHandle;
 
         MixProgram() {
-            super(MIX_FRAGMENT_SHADER);
+            super(graded(MIX_FRAGMENT_SHADER));
             blurredTextureHandle = GLES20.glGetUniformLocation(program, "bTexture");
             maskTextureHandle = GLES20.glGetUniformLocation(program, "mTexture");
             GLES20.glUseProgram(program);

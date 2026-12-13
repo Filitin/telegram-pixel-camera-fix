@@ -162,6 +162,10 @@ android {
 
         multiDexEnabled true
 
+        // pixelfix: own Telegram API keys, kept in the git-ignored local.properties
+        buildConfigField "int", "PIXELFIX_APP_ID", (getProps("PIXELFIX_APP_ID") ?: "0")
+        buildConfigField "String", "PIXELFIX_APP_HASH", "\"" + (getProps("PIXELFIX_APP_HASH") ?: "") + "\""
+
         externalNativeBuild {
             cmake {
                 version '3.22.1'

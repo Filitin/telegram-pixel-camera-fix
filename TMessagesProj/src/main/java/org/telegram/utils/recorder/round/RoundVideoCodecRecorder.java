@@ -58,6 +58,8 @@ final class RoundVideoCodecRecorder implements RoundVideoGlProcessor.FrameTiming
     private Runnable audioReadyListener;
     private Runnable videoReadyListener;
     private volatile boolean stopping;
+    private RoundVideoSizeGuard sizeGuard; // pixelfix: owned by the video drain thread after start
+    private boolean sizeLimitReached;
     private volatile boolean workersAbandoned;
     private volatile boolean segmentRejected;
     private boolean stopFinalizationStarted;
@@ -122,6 +124,7 @@ final class RoundVideoCodecRecorder implements RoundVideoGlProcessor.FrameTiming
             createVideoEncoder();
             createAudioEncoder();
             videoCodec.start();
+            startSizeGuard();
             prepared = true;
             diagnostics.log("codecs prepared: video=" + videoCodec.getName()
                     + ", audio=" + audioCodec.getName()
@@ -276,6 +279,8 @@ final class RoundVideoCodecRecorder implements RoundVideoGlProcessor.FrameTiming
     /**
      * Returns the AVC encoder configuration used for recording. Trimming re-encodes with the same
      * configuration so the re-encoded frames share the recorded SPS/PPS.
+     * pixelfix: always configured with the peak bitrate; RoundVideoSizeGuard lowers it at run time
+     * so the file stays under the server's 12 MiB round video limit.
      */
     @NonNull
     static MediaFormat createVideoEncoderFormat(int outputSize, int videoBitrate, int videoFrameRate) {
@@ -323,6 +328,63 @@ final class RoundVideoCodecRecorder implements RoundVideoGlProcessor.FrameTiming
         videoInputSurface = videoCodec.createInputSurface();
     }
 
+    /** pixelfix: sets up the size guard and applies its first bitrate for this segment. */
+    private void startSizeGuard() {
+        sizeLimitReached = false;
+        sizeGuard = new RoundVideoSizeGuard(
+                videoBitrate,
+                RoundVideoSession.DEFAULT_MAXIMUM_DURATION_MS * 1000L
+        );
+        long written = writer.getWrittenBytes();
+        int initial = sizeGuard.initialBitrate(written, timelineOffsetUs);
+        diagnostics.log("pixelfix size guard: peak=" + videoBitrate
+                + ", start=" + initial
+                + ", writtenBytes=" + written
+                + ", timelineOffsetMs=" + timelineOffsetUs / 1000L
+                + ", limitBytes=" + RoundVideoSizeGuard.SERVER_LIMIT_BYTES);
+        if (initial < videoBitrate) applyVideoBitrate(initial);
+    }
+
+    /**
+     * pixelfix: called on the drain thread after each video sample. About twice a second it
+     * re-plans the bitrate from the bytes written so far, honours the thermal guard, and ends the
+     * segment if the encoder ignored the plan and the file is about to turn square.
+     */
+    private void updateSizeGuard(long presentationTimeUs) {
+        RoundVideoSizeGuard guard = sizeGuard;
+        if (guard == null || sizeLimitReached) return;
+        long timelineUs = timelineOffsetUs + Math.max(0L, presentationTimeUs);
+        if (!guard.isDue(timelineUs)) return;
+        long written = writer.getWrittenBytes();
+        if (guard.isOverHardLimit(written)) {
+            sizeLimitReached = true;
+            diagnostics.log("pixelfix size guard: limit reached, ending segment: writtenBytes="
+                    + written + ", timelineMs=" + timelineUs / 1000L);
+            rejectSegment(new IOException("pixelfix: round video size limit reached"));
+            return;
+        }
+        guard.setPeakLimit(RoundVideoThermalGuard.lastKnownLevel() == RoundVideoThermalGuard.Level.HOT
+                ? RoundVideoThermalGuard.HOT_PEAK_BITRATE
+                : guard.getPeakBitrate());
+        int bitrate = guard.update(written, timelineUs);
+        if (bitrate > 0) {
+            applyVideoBitrate(bitrate);
+            diagnostics.log("pixelfix size guard: bitrate=" + bitrate
+                    + ", writtenBytes=" + written
+                    + ", timelineMs=" + timelineUs / 1000L);
+        }
+    }
+
+    private void applyVideoBitrate(int bitrate) {
+        try {
+            android.os.Bundle parameters = new android.os.Bundle();
+            parameters.putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bitrate);
+            videoCodec.setParameters(parameters);
+        } catch (IllegalStateException e) {
+            diagnostics.error("pixelfix size guard: bitrate change failed", e);
+        }
+    }
+
     private void createAudioEncoder() throws IOException {
         int minBufferSize = AudioRecord.getMinBufferSize(AUDIO_SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
         if (minBufferSize <= 0) throw new IllegalStateException("Unsupported audio recording configuration");
@@ -358,6 +420,7 @@ final class RoundVideoCodecRecorder implements RoundVideoGlProcessor.FrameTiming
                             recordSampleStats(true, info);
                             recordCodecLatency(info.presentationTimeUs);
                             writeSample(true, videoCodec.getOutputBuffer(index), info);
+                            updateSizeGuard(info.presentationTimeUs);
                         } else {
                             droppedVideoAfterStop++;
                         }

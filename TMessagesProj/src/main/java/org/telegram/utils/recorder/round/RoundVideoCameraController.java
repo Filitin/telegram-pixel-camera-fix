@@ -63,6 +63,8 @@ final class RoundVideoCameraController {
         final Size recordingSize;
         final float maximumZoomRatio;
         final boolean torchAvailable;
+        /** pixelfix: lens buttons for this camera, e.g. {0.5, 1, 5}; {1} when there is no choice. */
+        final float[] lensRatios;
 
         CameraInfo(
                 RoundVideoSession.CameraFacing facing,
@@ -70,7 +72,8 @@ final class RoundVideoCameraController {
                 RoundVideoSession.FrameRate frameRate,
                 Size recordingSize,
                 float maximumZoomRatio,
-                boolean torchAvailable
+                boolean torchAvailable,
+                float[] lensRatios
         ) {
             this.facing = facing;
             this.cameraResolution = cameraResolution;
@@ -78,6 +81,7 @@ final class RoundVideoCameraController {
             this.recordingSize = recordingSize;
             this.maximumZoomRatio = maximumZoomRatio;
             this.torchAvailable = torchAvailable;
+            this.lensRatios = lensRatios;
         }
     }
 
@@ -184,6 +188,21 @@ final class RoundVideoCameraController {
     private OutputPair regularFallbackPair;
     private long timelineOffsetUs;
     private volatile float zoomProgress;
+    /** pixelfix: chosen lens as a zoom ratio (0.5 ultrawide, 1 main, 5 telephoto); pinch adds on top. */
+    private volatile float lensRatio = 1f;
+    /** pixelfix: lens ratio the picture is at right now, gliding towards lensRatio (camera thread). */
+    private float shownLensRatio = 1f;
+    /** pixelfix: zoom ratio of the last request sent, pinch included (camera thread). */
+    private float appliedZoomRatio = 1f;
+    private float lensGlideFrom = 1f;
+    private float lensGlideTo = 1f;
+    private long lensGlideStartMs;
+    private long lensGlideDurationMs;
+    /** pixelfix: first glide step rebuilds the whole request (AE mode depends on the lens). */
+    private boolean lensGlideRebuild;
+    private static final long LENS_GLIDE_STEP_MS = 16L;
+    private static final long LENS_GLIDE_MIN_MS = 160L;
+    private static final long LENS_GLIDE_MAX_MS = 340L;
     private float maximumZoomRatio = 1f;
     private boolean torchEnabled;
     private boolean torchVerificationPending;
@@ -381,6 +400,17 @@ final class RoundVideoCameraController {
         if (!active || handler == null) return false;
         handler.removeCallbacks(applyZoomRunnable);
         handler.post(applyZoomRunnable);
+        return true;
+    }
+
+    /** pixelfix: switches lens by zoom ratio; the logical camera picks the physical lens. */
+    boolean setLensRatio(float ratio) {
+        float target = ratio > 0f ? ratio : 1f;
+        lensRatio = target;
+        Handler handler = cameraHandler;
+        if (!active || handler == null) return false;
+        diagnostics.log("pixelfix lens requested: ratio=" + target);
+        handler.post(() -> startLensGlide(target));
         return true;
     }
 
@@ -590,7 +620,7 @@ final class RoundVideoCameraController {
      * concurrently, so the first zoom ends dual-active and is applied once the standby closed.
      */
     private void applyZoomRequest() {
-        if (dualActiveMode && zoomProgress > 0f) {
+        if (dualActiveMode && (zoomProgress > 0f || lensRatio != 1f)) {
             if (!active || switchingCamera || captureSession == null
                     || !activeDualSessionConfigured) {
                 return;
@@ -599,6 +629,72 @@ final class RoundVideoCameraController {
             return;
         }
         applyRepeatingRequest();
+    }
+
+    private final Runnable lensGlideRunnable = this::stepLensGlide;
+
+    /**
+     * pixelfix: a lens button glides the zoom instead of jumping, like the stock camera. The
+     * glide starts where the picture is now (pinch included, which it takes over), runs in log
+     * space so every step looks like the same amount of zoom, and eases in and out. Passing
+     * through the ratios lets the logical camera hand over between lenses on its own.
+     */
+    private void startLensGlide(float target) {
+        if (!active || switchingCamera || target != lensRatio) return; // superseded by a newer tap
+        Handler handler = cameraHandler;
+        if (handler == null) return;
+        handler.removeCallbacks(lensGlideRunnable);
+        float from = appliedZoomRatio > 0f ? appliedZoomRatio : shownLensRatio;
+        zoomProgress = 0f;
+        shownLensRatio = from;
+        lensGlideFrom = from;
+        lensGlideTo = target;
+        double distance = Math.abs(Math.log(target / from));
+        lensGlideDurationMs = distance < 0.01
+                ? 0L
+                : Math.max(LENS_GLIDE_MIN_MS, Math.min(LENS_GLIDE_MAX_MS,
+                        Math.round(120.0 + 135.0 * distance)));
+        lensGlideStartMs = SystemClock.uptimeMillis();
+        lensGlideRebuild = true;
+        diagnostics.log("pixelfix lens glide: " + from + " -> " + target
+                + " in " + lensGlideDurationMs + " ms");
+        stepLensGlide();
+    }
+
+    private void stepLensGlide() {
+        if (!active || switchingCamera) return;
+        float t = lensGlideDurationMs <= 0L
+                ? 1f
+                : Math.min(1f, (SystemClock.uptimeMillis() - lensGlideStartMs)
+                        / (float) lensGlideDurationMs);
+        float eased = t * t * t * (t * (t * 6f - 15f) + 10f);
+        shownLensRatio = t >= 1f
+                ? lensGlideTo
+                : (float) Math.exp(Math.log(lensGlideFrom)
+                        + (Math.log(lensGlideTo) - Math.log(lensGlideFrom)) * eased);
+        CaptureRequest.Builder builder = repeatingBuilder;
+        if (lensGlideRebuild || dualActiveMode || builder == null || captureSession == null) {
+            lensGlideRebuild = false;
+            applyZoomRequest();
+        } else {
+            // only the zoom changes, so reuse the request instead of rebuilding it every frame
+            try {
+                applyZoom(builder);
+                submitRepeatingRequest();
+            } catch (CameraAccessException | RuntimeException e) {
+                diagnostics.log("pixelfix lens glide step failed, rebuilding request: " + e);
+                applyRepeatingRequest();
+            }
+        }
+        Handler handler = cameraHandler;
+        if (t < 1f && handler != null) {
+            handler.postDelayed(lensGlideRunnable, LENS_GLIDE_STEP_MS);
+        }
+    }
+
+    private void cancelLensGlide() {
+        Handler handler = cameraHandler;
+        if (handler != null) handler.removeCallbacks(lensGlideRunnable);
     }
 
     private final TextureView.SurfaceTextureListener previewListener =
@@ -851,6 +947,11 @@ final class RoundVideoCameraController {
         torchEnabled = false;
         torchVerificationPending = false;
         zoomProgress = 0f;
+        lensRatio = 1f; // pixelfix: the other camera starts on its main lens
+        cancelLensGlide();
+        shownLensRatio = 1f;
+        appliedZoomRatio = 1f;
+        pixelfixActivePhysicalId = null;
         callback.onCameraSwitchStarted(facing);
         cameraSwitchStartedNs = SystemClock.elapsedRealtimeNanos();
         diagnostics.log("camera device switch started: from=" + activeFacing + ", to=" + facing);
@@ -963,7 +1064,8 @@ final class RoundVideoCameraController {
                         activeFrameRate,
                         recordingSize,
                         maximumZoomRatio,
-                        isTorchAvailable()
+                        isTorchAvailable(),
+                        readLensRatios(characteristics, activeFacing)
                 ),
                 true
         );
@@ -1507,7 +1609,8 @@ final class RoundVideoCameraController {
                                         activeFrameRate,
                                         recordingSize,
                                         maximumZoomRatio,
-                                        isTorchAvailable()
+                                        isTorchAvailable(),
+                                        readLensRatios(characteristics, activeFacing)
                                 ),
                                 wasSwitch
                         );
@@ -1621,6 +1724,7 @@ final class RoundVideoCameraController {
         if (encoderFrameRate == 0) encoderFrameRate = expectedRecorder.getVideoFrameRate();
         diagnostics.log("common A/V start completed: segmentElapsedMs="
                 + elapsedMs(segmentStartedNs));
+        lockWhiteBalanceIfWanted();
         callback.onRecordingStarted();
     }
 
@@ -1713,6 +1817,8 @@ final class RoundVideoCameraController {
                 CaptureRequest.CONTROL_CAPTURE_INTENT_VIDEO_RECORD
         );
         setContinuousVideoAf(builder, selection.characteristics);
+        applyNaturalDetail(builder, selection.characteristics, logConfiguration);
+        applyWhiteBalance(builder, selection.characteristics, logConfiguration);
         if (selection.fpsRange != null) {
             builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, selection.fpsRange);
             if (logConfiguration) {
@@ -1722,6 +1828,12 @@ final class RoundVideoCameraController {
             }
         }
         if (activeControls) {
+            Range<Integer> hot = pixelfixThermalFpsRange;
+            if (hot != null && selection.fpsRange != null && selection.fpsRange.getUpper() > 30
+                    && selection.id.equals(pixelfixThermalFpsCameraId)
+                    && RoundVideoThermalGuard.lastKnownLevel() == RoundVideoThermalGuard.Level.HOT) {
+                builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, hot);
+            }
             applyZoom(builder);
             applyTorch(builder);
         } else {
@@ -1737,6 +1849,138 @@ final class RoundVideoCameraController {
         builder.setTag(requestGeneration);
         if (torchVerificationPending) torchVerificationGeneration = requestGeneration;
         return builder;
+    }
+
+    /**
+     * pixelfix: TEMPLATE_RECORD lets the HAL pick its default edge enhancement, which on the
+     * Pixel 11 Pro front camera makes round videos look over-sharpened. Turn sharpening off and
+     * use the noise reduction strength chosen in settings (light by default: HIGH_QUALITY smears
+     * faces); both fall back to whatever the camera advertises.
+     */
+    private void applyNaturalDetail(
+            @NonNull CaptureRequest.Builder builder,
+            @NonNull CameraCharacteristics characteristics,
+            boolean logConfiguration
+    ) {
+        int[] edgeModes = characteristics.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES);
+        if (org.telegram.utils.settings.SharedSettings.roundVideoNaturalDetail.get()) {
+            if (contains(edgeModes, CaptureRequest.EDGE_MODE_OFF)) {
+                builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF);
+            } else if (contains(edgeModes, CaptureRequest.EDGE_MODE_FAST)) {
+                builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST);
+            }
+        }
+        int[] noiseModes = characteristics.get(
+                CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES
+        );
+        int noiseChoice = org.telegram.utils.settings.SharedSettings.roundVideoNoiseReduction.get();
+        int wantedNoise = noiseChoice <= 0
+                ? CaptureRequest.NOISE_REDUCTION_MODE_OFF
+                : noiseChoice == 1
+                ? CaptureRequest.NOISE_REDUCTION_MODE_FAST
+                : CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY;
+        if (contains(noiseModes, wantedNoise)) {
+            builder.set(CaptureRequest.NOISE_REDUCTION_MODE, wantedNoise);
+        } else if (contains(noiseModes, CaptureRequest.NOISE_REDUCTION_MODE_FAST)) {
+            builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST);
+        }
+        if (logConfiguration) {
+            diagnostics.log("pixelfix natural detail: edgeModes=" + Arrays.toString(edgeModes)
+                    + ", noiseModes=" + Arrays.toString(noiseModes)
+                    + ", edge=" + builder.get(CaptureRequest.EDGE_MODE)
+                    + ", noise=" + builder.get(CaptureRequest.NOISE_REDUCTION_MODE));
+        }
+    }
+
+    /**
+     * pixelfix: camera white balance mode from settings (RoundVideoWhiteBalance.Mode); falls back
+     * to auto when the camera lacks the preset. AWB starts unlocked; see lockWhiteBalanceIfWanted.
+     */
+    private void applyWhiteBalance(
+            @NonNull CaptureRequest.Builder builder,
+            @NonNull CameraCharacteristics characteristics,
+            boolean logConfiguration
+    ) {
+        int[] awbModes = characteristics.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES);
+        RoundVideoWhiteBalance.Mode mode = RoundVideoWhiteBalance.Mode.fromIndex(
+                org.telegram.utils.settings.SharedSettings.roundVideoWhiteBalanceMode.get());
+        int awbMode = contains(awbModes, mode.awbMode)
+                ? mode.awbMode
+                : CaptureRequest.CONTROL_AWB_MODE_AUTO;
+        if (awbModes == null || contains(awbModes, awbMode)) {
+            builder.set(CaptureRequest.CONTROL_AWB_MODE, awbMode);
+        }
+        builder.set(CaptureRequest.CONTROL_AWB_LOCK, false);
+        if (logConfiguration) {
+            diagnostics.log("pixelfix white balance: wanted=" + mode
+                    + ", awbMode=" + builder.get(CaptureRequest.CONTROL_AWB_MODE)
+                    + ", available=" + Arrays.toString(awbModes)
+                    + ", temperature=" + org.telegram.utils.settings.SharedSettings.getRoundVideoTemperature()
+                    + ", tint=" + org.telegram.utils.settings.SharedSettings.roundVideoTint.get()
+                    + ", lockWhileRecording=" + org.telegram.utils.settings.SharedSettings.roundVideoLockWhiteBalance.get());
+        }
+    }
+
+    /**
+     * pixelfix: once recording has started, AWB has settled on the preview, so freeze it there:
+     * colours then stay the same for the whole round video instead of shifting as the face or
+     * the background changes. Only for Auto mode (presets do not drift anyway).
+     */
+    private void lockWhiteBalanceIfWanted() {
+        CaptureRequest.Builder builder = repeatingBuilder;
+        CameraCharacteristics current = characteristics;
+        if (builder == null || current == null
+                || !org.telegram.utils.settings.SharedSettings.roundVideoLockWhiteBalance.get()
+                || !Boolean.TRUE.equals(current.get(CameraCharacteristics.CONTROL_AWB_LOCK_AVAILABLE))) {
+            return;
+        }
+        Integer awbMode = builder.get(CaptureRequest.CONTROL_AWB_MODE);
+        if (awbMode != null && awbMode != CaptureRequest.CONTROL_AWB_MODE_AUTO) return;
+        try {
+            builder.set(CaptureRequest.CONTROL_AWB_LOCK, true);
+            submitRepeatingRequest();
+            diagnostics.log("pixelfix white balance: locked for this recording");
+        } catch (CameraAccessException | RuntimeException e) {
+            diagnostics.error("pixelfix white balance: lock failed", e);
+        }
+    }
+
+    private CaptureRequest.Builder pixelfixThermalBuilder;
+    private Range<Integer> pixelfixThermalFpsRange;
+    private String pixelfixThermalFpsCameraId;
+
+    /**
+     * pixelfix: when the phone gets hot (RoundVideoThermalGuard.Level.HOT) while the camera runs
+     * above 30 fps, drop the capture rate to 30 fps for the rest of this camera session. Halving
+     * the frame rate halves the work of sensor, ISP, GPU denoise and encoder. A new request
+     * builder (camera switch, new segment) gets the check again.
+     */
+    private void checkThermalFrameRate() {
+        if (RoundVideoThermalGuard.pollLevel(context) != RoundVideoThermalGuard.Level.HOT) return;
+        CaptureRequest.Builder builder = repeatingBuilder;
+        CameraCharacteristics current = characteristics;
+        if (builder == null || current == null || builder == pixelfixThermalBuilder) return;
+        Range<Integer> range = builder.get(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE);
+        if (range == null || range.getUpper() <= 30) {
+            pixelfixThermalBuilder = builder;
+            return;
+        }
+        Range<Integer> slower = findBestFpsRange(
+                current.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES),
+                30
+        );
+        pixelfixThermalBuilder = builder;
+        if (slower == null) return;
+        pixelfixThermalFpsRange = slower;
+        pixelfixThermalFpsCameraId = cameraId;
+        try {
+            builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, slower);
+            submitRepeatingRequest();
+            diagnostics.log("pixelfix thermal: phone is hot, camera fps range " + range
+                    + " -> " + slower);
+        } catch (CameraAccessException | RuntimeException e) {
+            diagnostics.error("pixelfix thermal: fps change failed", e);
+        }
     }
 
     private void submitRepeatingRequest() throws CameraAccessException {
@@ -1757,6 +2001,9 @@ final class RoundVideoCameraController {
                 ) {
                     if (session != captureSession) return;
                     verifyTorchResult(request, result);
+                    logActivePhysicalLens(result);
+                    logPixelfixResult(result);
+                    checkThermalFrameRate();
                     Long timestampNs = result.get(CaptureResult.SENSOR_TIMESTAMP);
                     if (timestampNs == null || timestampNs <= captureFpsLastTimestampNs) return;
                     long callbackNs = SystemClock.elapsedRealtimeNanos();
@@ -1926,13 +2173,19 @@ final class RoundVideoCameraController {
 
     private void applyZoom(@NonNull CaptureRequest.Builder builder) {
         // Zoom is applied only after dual-active ended, see applyZoomRequest().
-        float ratio = dualActiveMode ? 1f : 1f + zoomProgress * (maximumZoomRatio - 1f);
+        // pixelfix: pinch zoom starts from the chosen lens instead of from 1x
+        float base = shownLensRatio;
+        float ratio = dualActiveMode
+                ? 1f
+                : base + zoomProgress * (Math.max(maximumZoomRatio, base) - base);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             Range<Float> range = characteristics == null
                     ? null
                     : characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
             if (range != null) {
-                builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, clamp(ratio, range.getLower(), range.getUpper()));
+                ratio = clamp(ratio, range.getLower(), range.getUpper());
+                builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, ratio);
+                appliedZoomRatio = ratio;
                 return;
             }
         }
@@ -1940,6 +2193,8 @@ final class RoundVideoCameraController {
                 ? null
                 : characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
         if (activeArray == null) return;
+        ratio = Math.max(1f, ratio); // a crop region cannot widen past the sensor
+        appliedZoomRatio = ratio;
         int cropWidth = Math.max(1, Math.round(activeArray.width() / ratio));
         int cropHeight = Math.max(1, Math.round(activeArray.height() / ratio));
         int left = activeArray.centerX() - cropWidth / 2;
@@ -1956,6 +2211,15 @@ final class RoundVideoCameraController {
         if (contains(aeModes, CaptureRequest.CONTROL_AE_MODE_ON)) {
             builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
         }
+        // pixelfix: Low Light Boost brightens dark scenes (needs AE without torch, Android 15+).
+        // It keeps the logical camera on its main lens, so a 5x lens tap would only crop the main
+        // lens; it is used on the 1x lens only, and 0.5 / 5 get the real ultrawide / telephoto.
+        if (!enabled && lensRatio == 1f && wantsLowLightBoost(aeModes)) {
+            builder.set(
+                    CaptureRequest.CONTROL_AE_MODE,
+                    CaptureRequest.CONTROL_AE_MODE_ON_LOW_LIGHT_BOOST_BRIGHTNESS_PRIORITY
+            );
+        }
         builder.set(
                 CaptureRequest.FLASH_MODE,
                 enabled
@@ -1969,6 +2233,91 @@ final class RoundVideoCameraController {
                     + ", flashMode=" + builder.get(CaptureRequest.FLASH_MODE)
                     + ", cameraId=" + cameraId);
         }
+    }
+
+    private static boolean wantsLowLightBoost(@Nullable int[] aeModes) {
+        return Build.VERSION.SDK_INT >= 35
+                && org.telegram.utils.settings.SharedSettings.roundVideoLowLightBoost.get()
+                && contains(aeModes, 6 /* CONTROL_AE_MODE_ON_LOW_LIGHT_BOOST_BRIGHTNESS_PRIORITY */);
+    }
+
+    private String pixelfixActivePhysicalId;
+
+    /**
+     * pixelfix: the logical back camera decides by itself which physical lens streams (main,
+     * ultrawide or telephoto). Log every change, and what the lens buttons asked for, so a 5x
+     * that only crops the main lens shows up with the reason (too close or too dark).
+     */
+    private void logActivePhysicalLens(@NonNull TotalCaptureResult result) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return;
+        String id = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID);
+        if (id == null || id.equals(pixelfixActivePhysicalId)) return;
+        pixelfixActivePhysicalId = id;
+        StringBuilder sb = new StringBuilder("pixelfix active lens: physicalId=").append(id);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            sb.append(", zoom=").append(result.get(CaptureResult.CONTROL_ZOOM_RATIO));
+        }
+        sb.append(", lensButton=").append(lensRatio);
+        Float focus = result.get(CaptureResult.LENS_FOCUS_DISTANCE);
+        sb.append(", focusDiopters=").append(focus == null ? "?"
+                : String.format(java.util.Locale.US, "%.2f", focus));
+        if (focus != null && focus > 0f) {
+            sb.append(" (~").append(Math.round(100f / focus)).append(" cm)");
+        }
+        sb.append(", iso=").append(result.get(CaptureResult.SENSOR_SENSITIVITY));
+        Long exposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+        sb.append(", expMs=").append(exposureNs == null ? "?"
+                : String.format(java.util.Locale.US, "%.1f", exposureNs / 1e6));
+        sb.append(", aeMode=").append(result.get(CaptureResult.CONTROL_AE_MODE));
+        diagnostics.log(sb.toString());
+    }
+
+    private int pixelfixResultCount;
+    private int pixelfixAfChanges;
+    private Integer pixelfixLastAfState;
+
+    /** pixelfix: every ~2 s, log what exposure the camera actually used, to tune low light. */
+    private void logPixelfixResult(@NonNull TotalCaptureResult result) {
+        Integer sensorIso = result.get(CaptureResult.SENSOR_SENSITIVITY);
+        if (sensorIso != null) {
+            Integer boost = result.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST);
+            // post-RAW digital boost is in units of 100 = x1; it amplifies noise like ISO does
+            int effective = boost == null || boost <= 0
+                    ? sensorIso
+                    : Math.round(sensorIso * boost / 100f);
+            RoundVideoOverlayRenderer.sensorIso = effective;
+        }
+        if (!diagnostics.isEnabled()) return;
+        Integer afState = result.get(CaptureResult.CONTROL_AF_STATE);
+        if (afState != null && !afState.equals(pixelfixLastAfState)) {
+            if (pixelfixLastAfState != null) pixelfixAfChanges++;
+            pixelfixLastAfState = afState;
+        }
+        if (pixelfixResultCount++ % 60 != 0) return;
+        StringBuilder sb = new StringBuilder("pixelfix exposure: aeMode=")
+                .append(result.get(CaptureResult.CONTROL_AE_MODE))
+                .append(", expMs=");
+        Long exposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+        sb.append(exposureNs == null ? "?" : String.format(java.util.Locale.US, "%.1f", exposureNs / 1e6));
+        sb.append(", iso=").append(result.get(CaptureResult.SENSOR_SENSITIVITY));
+        sb.append(", frameMs=");
+        Long frameNs = result.get(CaptureResult.SENSOR_FRAME_DURATION);
+        sb.append(frameNs == null ? "?" : String.format(java.util.Locale.US, "%.1f", frameNs / 1e6));
+        sb.append(", af=").append(result.get(CaptureResult.CONTROL_AF_STATE));
+        sb.append(", afChanges=").append(pixelfixAfChanges);
+        pixelfixAfChanges = 0;
+        Float focus = result.get(CaptureResult.LENS_FOCUS_DISTANCE);
+        sb.append(", focusDiopters=").append(focus == null ? "?" : String.format(java.util.Locale.US, "%.2f", focus));
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            sb.append(", zoom=").append(result.get(CaptureResult.CONTROL_ZOOM_RATIO));
+        }
+        sb.append(", lens=").append(pixelfixActivePhysicalId);
+        sb.append(", edge=").append(result.get(CaptureResult.EDGE_MODE));
+        sb.append(", noise=").append(result.get(CaptureResult.NOISE_REDUCTION_MODE));
+        if (Build.VERSION.SDK_INT >= 35) {
+            sb.append(", lowLightBoost=").append(result.get(CaptureResult.CONTROL_LOW_LIGHT_BOOST_STATE));
+        }
+        diagnostics.log(sb.toString());
     }
 
     private void selectCameraAndSizes(@NonNull RoundVideoSession.CameraFacing facing)
@@ -2165,6 +2514,14 @@ final class RoundVideoCameraController {
             diagnostics.log("camera dual-active capability: supported=false, reason=Samsung Exynos");
             return;
         }
+        // pixelfix: on the Pixel 11 Pro (Android 17) the Google camera HAL aborts when two cameras
+        // stream at once: both run the ML white-balance detector on the TPU and it fails with
+        // "Concurrent call detected in Tachyon client library", killing the recording.
+        if ("Google".equalsIgnoreCase(Build.MANUFACTURER)) {
+            dualDisabled = true;
+            diagnostics.log("camera dual-active capability: supported=false, reason=pixelfix Google HAL");
+            return;
+        }
         CameraSelection initial = captureSelection();
         RoundVideoSession.CameraFacing otherFacing = initial.facing
                 == RoundVideoSession.CameraFacing.FRONT
@@ -2277,6 +2634,34 @@ final class RoundVideoCameraController {
         return false;
     }
 
+    /**
+     * pixelfix: lens buttons offered for a camera. A zoom ratio below 1 means the logical camera
+     * can switch to its ultrawide (shown rounded, e.g. 0.5); 5 is offered on the back camera when
+     * it zooms that far (the Pixel Pro telephoto is 5x optical). Front camera: usually just 1.
+     */
+    @NonNull
+    private static float[] readLensRatios(
+            @Nullable CameraCharacteristics cameraCharacteristics,
+            @Nullable RoundVideoSession.CameraFacing facing
+    ) {
+        if (cameraCharacteristics == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return new float[]{1f};
+        }
+        Range<Float> range = cameraCharacteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+        if (range == null) return new float[]{1f};
+        ArrayList<Float> ratios = new ArrayList<>(3);
+        if (range.getLower() < 0.95f) {
+            ratios.add(Math.max(range.getLower(), Math.round(range.getLower() * 10f) / 10f));
+        }
+        ratios.add(1f);
+        if (facing == RoundVideoSession.CameraFacing.BACK && range.getUpper() >= 5f) {
+            ratios.add(5f);
+        }
+        float[] result = new float[ratios.size()];
+        for (int i = 0; i < result.length; i++) result[i] = ratios.get(i);
+        return result;
+    }
+
     private float readMaximumZoomRatio(@NonNull CameraCharacteristics cameraCharacteristics) {
         float maximum = 1f;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -2315,9 +2700,20 @@ final class RoundVideoCameraController {
             @NonNull CameraCandidate current,
             @NonNull RoundVideoSession.CameraFacing facing
     ) {
-        return facing == RoundVideoSession.CameraFacing.BACK
-                && hasFlashUnit(candidate.characteristics)
-                && !hasFlashUnit(current.characteristics);
+        if (facing != RoundVideoSession.CameraFacing.BACK) return false;
+        boolean candidateFlash = hasFlashUnit(candidate.characteristics);
+        boolean currentFlash = hasFlashUnit(current.characteristics);
+        if (candidateFlash != currentFlash) return candidateFlash;
+        // pixelfix: between equals, the logical camera that reaches the ultrawide (zoom below
+        // 1x) wins, so the 0.5 lens button is available
+        return minimumZoomRatio(candidate.characteristics)
+                < minimumZoomRatio(current.characteristics) - 0.01f;
+    }
+
+    private static float minimumZoomRatio(@NonNull CameraCharacteristics characteristics) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return 1f;
+        Range<Float> range = characteristics.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+        return range == null ? 1f : range.getLower();
     }
 
     private static boolean hasFlashUnit(@NonNull CameraCharacteristics characteristics) {
@@ -2793,6 +3189,22 @@ final class RoundVideoCameraController {
         );
         if (preferred != null) return preferred;
 
+        // pixelfix: 640 output steps down through 960 and 720 crops before the 1:1 LOW tier
+        if (outputResolution == RoundVideoSession.OutputResolution.P640
+                && requestedResolution != RoundVideoSession.CameraResolution.LOW) {
+            int[] fallbackCrops = {960, 720};
+            for (int crop : fallbackCrops) {
+                if (crop >= preferredCrop) continue;
+                OutputPair fallback = chooseTierPair(
+                        sizes,
+                        sensorAspectRatio,
+                        crop,
+                        RoundVideoSession.CameraResolution.MEDIUM
+                );
+                if (fallback != null) return fallback;
+            }
+        }
+
         if (outputResolution == RoundVideoSession.OutputResolution.P360
                 && requestedResolution == RoundVideoSession.CameraResolution.MEDIUM) {
             OutputPair mediumFallback = chooseTierPair(
@@ -2901,6 +3313,12 @@ final class RoundVideoCameraController {
     ) {
         if (cameraResolution == RoundVideoSession.CameraResolution.LOW) {
             return outputResolution.getSize();
+        }
+        if (outputResolution == RoundVideoSession.OutputResolution.P640) {
+            // pixelfix: 1080 (a 1440x1080 or 1920x1080 stream) stays inside the 1088 short-side
+            // bandwidth cap that 60 fps relies on; the softening and denoise taps, spaced in
+            // output pixels, smooth the 1.69x downscale.
+            return cameraResolution == RoundVideoSession.CameraResolution.HIGH ? 1080 : 960;
         }
         if (outputResolution == RoundVideoSession.OutputResolution.P480) {
             return cameraResolution == RoundVideoSession.CameraResolution.HIGH ? 960 : 720;

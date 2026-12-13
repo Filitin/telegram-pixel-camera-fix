@@ -43,6 +43,7 @@ final class RoundVideoMp4Writer {
     private int videoTrack = -1;
     private int audioTrack = -1;
     private long availableSize;
+    private long writtenSampleBytes; // pixelfix: for RoundVideoSizeGuard
     private long videoSamples;
     private long audioSamples;
     private long liveSegmentOffsetUs = Long.MIN_VALUE;
@@ -102,6 +103,14 @@ final class RoundVideoMp4Writer {
 
     synchronized int getEncoderFrameRate() {
         return encoderFrameRate;
+    }
+
+    /**
+     * pixelfix: bytes in the output so far: sample data written (all segments) or the file on
+     * disk, whichever is larger, so a remuxed or replaced file is counted too.
+     */
+    synchronized long getWrittenBytes() {
+        return Math.max(writtenSampleBytes, file.length());
     }
 
     /** Returns the presentation duration of the samples written so far. */
@@ -226,6 +235,7 @@ final class RoundVideoMp4Writer {
             );
             if (video) videoSamples++;
             else audioSamples++;
+            writtenSampleBytes += sampleInfo.size;
             if (size > 0) notifyAvailable(size);
         } catch (Exception e) {
             String details = video

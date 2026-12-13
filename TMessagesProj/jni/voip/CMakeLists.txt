@@ -24,7 +24,18 @@ foreach(shim
     list(GET shim_parts 0 shim_link)
     list(GET shim_parts 1 shim_target)
     if (NOT EXISTS ${WEBRTC_SHIMS}/${shim_link})
-        file(CREATE_LINK ${CMAKE_HOME_DIRECTORY}/${shim_target} ${WEBRTC_SHIMS}/${shim_link} SYMBOLIC)
+        if (CMAKE_HOST_WIN32)
+            # pixelfix: symlinks need admin/Developer Mode on Windows; directory junctions do not
+            file(TO_NATIVE_PATH ${CMAKE_HOME_DIRECTORY}/${shim_target} shim_target_native)
+            file(TO_NATIVE_PATH ${WEBRTC_SHIMS}/${shim_link} shim_link_native)
+            execute_process(COMMAND cmd /c mklink /J "${shim_link_native}" "${shim_target_native}"
+                    RESULT_VARIABLE shim_result OUTPUT_QUIET)
+            if (NOT shim_result EQUAL 0)
+                message(FATAL_ERROR "mklink /J failed for ${shim_link}")
+            endif()
+        else()
+            file(CREATE_LINK ${CMAKE_HOME_DIRECTORY}/${shim_target} ${WEBRTC_SHIMS}/${shim_link} SYMBOLIC)
+        endif()
     endif()
 endforeach()
 
