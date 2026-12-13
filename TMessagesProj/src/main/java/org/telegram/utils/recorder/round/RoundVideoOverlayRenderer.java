@@ -438,6 +438,12 @@ final class RoundVideoOverlayRenderer {
     private final int switchNewBlurSize;
     private Size inputSize;
     private int sourceCropSize;
+    /**
+     * pixelfix16: zoom done here instead of in the camera. A physical lens session streams the
+     * sensor's whole view (the HAL ignores zoom on physical streams), so zoom between the lens
+     * buttons and pinch zoom shrink the square crop instead. 1 = no extra zoom.
+     */
+    private float digitalZoom = 1f;
     private final boolean compositionEnabled;
     private final boolean explicitTextureLod;
     private final CameraProgram cameraProgram;
@@ -1502,16 +1508,28 @@ final class RoundVideoOverlayRenderer {
     private void updateCameraTextureBuffers() {
         cameraTextureBuffer = createCameraTextureBuffer(
                 inputSize,
-                sourceCropSize,
+                getCropSize(),
                 false,
                 displayRotation
         );
         rotatedCameraTextureBuffer = createCameraTextureBuffer(
                 inputSize,
-                sourceCropSize,
+                getCropSize(),
                 true,
                 displayRotation
         );
+    }
+
+    /** pixelfix16: extra zoom applied by shrinking the crop (GL thread). */
+    void setDigitalZoom(float zoom) {
+        float z = Math.max(1f, zoom);
+        if (Math.abs(z - digitalZoom) < 0.0005f) return;
+        digitalZoom = z;
+        updateCameraTextureBuffers();
+        // the temporal history no longer lines up with the new crop
+        historyValid = false;
+        lastHistoryFrameNs = 0;
+        denoiseHistoryValid = false;
     }
 
     /**
@@ -1565,10 +1583,11 @@ final class RoundVideoOverlayRenderer {
     }
 
     private int getCropSize() {
-        return Math.min(
+        int crop = Math.min(
                 sourceCropSize,
                 Math.min(inputSize.getWidth(), inputSize.getHeight())
         );
+        return digitalZoom > 1f ? Math.max(2, Math.round(crop / digitalZoom)) : crop;
     }
 
     private static boolean swapsTextureAxes(float[] matrix) {

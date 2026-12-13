@@ -126,3 +126,28 @@ Query answers (front camera 1):
   Copies committed under `pixelfix-tools/raw-pipeline/`.
 - Open: real write speed on the phone (60 × 3.3 MB = 200 MB/s); if it drops frames, save
   fewer frames or buffer more.
+
+## Lens fix — every lens button on its own physical sensor (2026-12-13)
+
+- User report: the app records from whatever physical camera the HAL picks, not the sensor the
+  lens button names. Logs agree: the logical camera picks the lens itself. Log 12 Dec 21:06:
+  back camera on the **1x button streamed from the ultrawide (physical 3)**; 5x never reached the
+  telephoto until pixelfix14's special case. Front 1x streamed from virtual camera 8 (a crop).
+- **pixelfix16** (built 2026-12-13 01:04, `apk/Warmgram-Dev-13.4.6-pixelfix16.apk`, not committed):
+  pixelfix14's telephoto-only session is now used for every lens. The physical cameras are read
+  from focal length / sensor width (back 3 = 0.51x, 2 = 1x, 4 = 4.29x; front 7 = 0.90x, 8 = 1x;
+  two cameras with the same lens = real sensor + crop, keep the larger sensor, so front uses 7).
+  Each session has one stream on that physical camera, checked with
+  `isSessionConfigurationSupported`; refused or failed → next lens / logical session.
+  The HAL ignores zoom on physical streams, so zoom past the lens (front 1x = 7 + 1.116 crop,
+  back 5x = tele + 1.165 crop, pinch) is done in GL by shrinking the square crop
+  (`RoundVideoGlProcessor.setDigitalZoom`). Lens taps on another sensor = hard cut (~200 ms);
+  same sensor = smooth glide. Pinching from 0.5x past ~1x swaps to the main sensor.
+  New setting "Lens buttons use the real sensor" (on; off = old logical behaviour).
+  Logs: `pixelfix physical lenses`, `pixelfix lens session`, `pixelfix lens result`,
+  `pixelfix active lens ... lensSession=`.
+- To check on the phone: each button's `logicalActive`/`lensSession` id, 60 fps held on each
+  sensor, Low Light Boost (aeMode 6) on the physical main sensor, no new camera error traces.
+- Known trade-off: GL zoom upsamples the 1920x1080 stream, so pinch zoom is softer than the
+  HAL's sensor crop (main at 4x: 270 px of source per 640 px output).
+- This also lines up with the RAW plan: RAW at 60 fps needs physical streams anyway.

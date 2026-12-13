@@ -99,6 +99,14 @@ public final class SharedSettings {
     public static final BooleanSetting roundVideoLowLightBoost =
         BooleanSetting.of("pixelfix_round_video_low_light_boost2", false);
 
+    /**
+     * pixelfix16: each lens button streams straight from its own physical sensor (back:
+     * ultrawide / main / telephoto, front: the real sensor) instead of letting the logical
+     * camera pick one. Off = the old logical-camera behaviour.
+     */
+    public static final BooleanSetting roundVideoPhysicalLens =
+        BooleanSetting.of("pixelfix_round_video_physical_lens", true);
+
     public static final BooleanSetting roundVideoComposition =
         BooleanSetting.of("round_video_composition", true);
 

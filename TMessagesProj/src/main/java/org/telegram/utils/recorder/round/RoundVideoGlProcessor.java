@@ -123,6 +123,8 @@ final class RoundVideoGlProcessor {
     private volatile boolean started;
     /** Display rotation applied to the camera quad; see RoundVideoOverlayRenderer. */
     private volatile int displayRotation;
+    /** pixelfix16: zoom done in GL for physical lens sessions, see setDigitalZoom. */
+    private volatile float digitalZoom = 1f;
     private volatile boolean recordingStarted;
     private volatile Runnable firstFrameListener;
     private Runnable dualSwitchFrameListener;
@@ -453,6 +455,24 @@ final class RoundVideoGlProcessor {
         });
     }
 
+    /**
+     * pixelfix16: extra zoom on top of the camera picture, done by shrinking the square crop.
+     * Used when the session streams straight from one physical sensor, where the HAL does not
+     * zoom. Safe to call from any thread.
+     */
+    public void setDigitalZoom(float zoom) {
+        float z = Math.max(1f, zoom);
+        if (z == digitalZoom) return;
+        digitalZoom = z;
+        Handler currentHandler = handler;
+        if (!started || currentHandler == null) return;
+        currentHandler.post(() -> {
+            if (overlayRenderer == null) return;
+            overlayRenderer.setDigitalZoom(digitalZoom);
+            setInputTextureFilter();
+        });
+    }
+
     public void configureSecondaryInput(
             @NonNull Size size,
             int cropSize,
@@ -582,6 +602,7 @@ final class RoundVideoGlProcessor {
                 compositionEnabled
         );
         overlayRenderer.setDisplayRotation(displayRotation);
+        overlayRenderer.setDigitalZoom(digitalZoom);
         diagnostics.log(overlayRenderer.describeDenoise());
         GLES20.glViewport(0, 0, outputSize, outputSize);
     }
@@ -639,7 +660,8 @@ final class RoundVideoGlProcessor {
 
     private void setInputTextureFilter(int id, int cropSize) {
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, id);
-        int filter = cropSize == outputSize ? GLES20.GL_NEAREST : GLES20.GL_LINEAR;
+        int filter = cropSize == outputSize && digitalZoom == 1f
+                ? GLES20.GL_NEAREST : GLES20.GL_LINEAR;
         GLES20.glTexParameteri(
                 GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
                 GLES20.GL_TEXTURE_MIN_FILTER,

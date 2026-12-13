@@ -57,13 +57,14 @@ public class RoundVideoSettingsActivity extends BaseFragment {
     private static final int ROW_NOISE = 17;
     private static final int ROW_NATURAL_DETAIL = 18;
     private static final int ROW_LOW_LIGHT_BOOST = 19;
-    private static final int ROW_THERMAL = 20;
-    private static final int ROW_PIXELFIX_INFO = 21;
+    private static final int ROW_PHYSICAL_LENS = 20;
+    private static final int ROW_THERMAL = 21;
+    private static final int ROW_PIXELFIX_INFO = 22;
     // pixelfix: debug builds on Android 12+ get one more row, the RAW feasibility probe
-    private static final int ROW_RAW_PROBE = 22;
+    private static final int ROW_RAW_PROBE = 23;
     private static final boolean SHOW_RAW_PROBE = org.telegram.messenger.BuildVars.DEBUG_VERSION
             && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S;
-    private static final int ROW_COUNT = SHOW_RAW_PROBE ? 23 : 22;
+    private static final int ROW_COUNT = SHOW_RAW_PROBE ? 24 : 23;
 
     private static final String[] NOISE_LABELS = {"Off", "Light", "Strong"};
 
@@ -183,6 +184,9 @@ public class RoundVideoSettingsActivity extends BaseFragment {
             adapter.notifyItemChanged(position);
         } else if (position == ROW_LOW_LIGHT_BOOST) {
             SharedSettings.roundVideoLowLightBoost.set(!SharedSettings.roundVideoLowLightBoost.get());
+            adapter.notifyItemChanged(position);
+        } else if (position == ROW_PHYSICAL_LENS) {
+            SharedSettings.roundVideoPhysicalLens.set(!SharedSettings.roundVideoPhysicalLens.get());
             adapter.notifyItemChanged(position);
         } else if (position == ROW_WB_MODE) {
             RoundVideoWhiteBalance.Mode[] modes = RoundVideoWhiteBalance.Mode.values();
@@ -347,6 +351,7 @@ public class RoundVideoSettingsActivity extends BaseFragment {
                     || position == ROW_NOISE
                     || position == ROW_NATURAL_DETAIL
                     || position == ROW_LOW_LIGHT_BOOST
+                    || position == ROW_PHYSICAL_LENS
                     || position == ROW_WB_MODE
                     || position == ROW_WB_LOCK
                     || position == ROW_THERMAL
@@ -400,6 +405,12 @@ public class RoundVideoSettingsActivity extends BaseFragment {
                     cell.setTextAndCheck(
                             "Low light boost (may stutter in the dark)",
                             SharedSettings.roundVideoLowLightBoost.get(),
+                            true
+                    );
+                } else if (position == ROW_PHYSICAL_LENS) {
+                    cell.setTextAndCheck(
+                            "Lens buttons use the real sensor",
+                            SharedSettings.roundVideoPhysicalLens.get(),
                             true
                     );
                 } else if (position == ROW_WB_LOCK) {
@@ -513,7 +524,7 @@ public class RoundVideoSettingsActivity extends BaseFragment {
             }
             if (position == ROW_COMPOSITION || position == ROW_NATURAL_DETAIL
                     || position == ROW_LOW_LIGHT_BOOST || position == ROW_WB_LOCK
-                    || position == ROW_THERMAL) {
+                    || position == ROW_PHYSICAL_LENS || position == ROW_THERMAL) {
                 return TYPE_CHECK;
             }
             if (position == ROW_TEMPERATURE || position == ROW_TINT || position == ROW_CONTRAST
