@@ -44,6 +44,7 @@ public class RoundVideoRawProbeActivity extends BaseFragment implements RoundVid
     private TextureView textureView;
     private TextView logView;
     private ScrollView logScroll;
+    private Button burstButton;
     private Button autoButton;
     private Button queryButton;
     private Button pickButton;
@@ -93,16 +94,22 @@ public class RoundVideoRawProbeActivity extends BaseFragment implements RoundVid
         });
         root.addView(textureView, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 200));
 
+        LinearLayout burstRow = new LinearLayout(context);
+        burstRow.setOrientation(LinearLayout.HORIZONTAL);
+        burstButton = makeButton(context, "RAW burst (1 s)", v -> pickBurst());
+        burstRow.addView(burstButton, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 2f));
+        root.addView(burstRow, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
+
         LinearLayout buttons = new LinearLayout(context);
         buttons.setOrientation(LinearLayout.HORIZONTAL);
         autoButton = makeButton(context, "Auto test", v -> startAuto());
         queryButton = makeButton(context, "Front query", v -> startFrontQuery());
         pickButton = makeButton(context, "Pick one", v -> pickOne());
         stopButton = makeButton(context, "Stop", v -> stopAll());
+        burstRow.addView(stopButton, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
         buttons.addView(autoButton, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
         buttons.addView(queryButton, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
         buttons.addView(pickButton, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
-        buttons.addView(stopButton, LayoutHelper.createLinear(0, LayoutHelper.WRAP_CONTENT, 1f));
         root.addView(buttons, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT));
 
         logScroll = new ScrollView(context);
@@ -113,9 +120,10 @@ public class RoundVideoRawProbeActivity extends BaseFragment implements RoundVid
         logView.setTextIsSelectable(true);
         int pad = AndroidUtilities.dp(8);
         logView.setPadding(pad, pad, pad, pad);
-        logView.setText("Front query: asks the front camera about 11 setups (instant), then streams"
-                + " the best accepted one for 60 s. Keep the phone still, pointing at a normal indoor"
-                + " scene. Report: Android/data/<app>/files/raw-probe/\n");
+        logView.setText("RAW burst: pick a camera and frame rate, aim, and hold still for about 3 s"
+                + " (1.5 s warm-up, then 1 s is saved, about 200 MB at 60 fps)."
+                + " Saved to Android/data/<app>/files/raw-bursts/.\n"
+                + "Front query / Auto test / Pick one: phase 1 camera tests (files/raw-probe/).\n");
         logScroll.addView(logView, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(logScroll, LayoutHelper.createLinear(LayoutHelper.MATCH_PARENT, 0, 1f));
@@ -137,6 +145,7 @@ public class RoundVideoRawProbeActivity extends BaseFragment implements RoundVid
 
     private void updateButtons() {
         if (autoButton == null) return;
+        burstButton.setEnabled(!running);
         autoButton.setEnabled(!running);
         queryButton.setEnabled(!running);
         pickButton.setEnabled(!running);
@@ -199,6 +208,22 @@ public class RoundVideoRawProbeActivity extends BaseFragment implements RoundVid
             running = false;
             runConfig(next);
         }, 3000);
+    }
+
+    private void pickBurst() {
+        if (running) return;
+        RoundVideoRawProbe.Config[] presets = RoundVideoRawProbe.burstPresets();
+        CharSequence[] labels = new CharSequence[presets.length];
+        for (int i = 0; i < presets.length; i++) labels[i] = presets[i].label;
+        AlertDialog.Builder builder = new AlertDialog.Builder(getParentActivity());
+        builder.setTitle("RAW burst");
+        builder.setItems(labels, (dialog, which) -> {
+            if (!ready()) return;
+            autoMode = false;
+            queue.clear();
+            runConfig(presets[which]);
+        });
+        showDialog(builder.create());
     }
 
     private void pickOne() {

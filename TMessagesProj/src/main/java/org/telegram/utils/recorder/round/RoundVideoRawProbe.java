@@ -98,6 +98,9 @@ public final class RoundVideoRawProbe {
         public final int previewHeight;
         /** Pass the request as session parameters (fps range, zoom) when configuring. */
         public final boolean sessionParams;
+        /** pixelfix phase 2: save this many RAW frames after the warm-up (0 = probe only). */
+        public int burstFrames;
+        @NonNull public String burstTag = "";
 
         public Config(@NonNull String label, @NonNull String logicalId, @Nullable String physicalId,
                 int rawWidth, int rawHeight, int fps, float zoom, int durationSec) {
@@ -125,8 +128,18 @@ public final class RoundVideoRawProbe {
 
         @NonNull
         public Config withDuration(int seconds) {
-            return new Config(label, logicalId, physicalId, format, rawWidth, rawHeight, fps, zoom,
+            Config c = new Config(label, logicalId, physicalId, format, rawWidth, rawHeight, fps, zoom,
                     seconds, previewMode, previewWidth, previewHeight, sessionParams);
+            c.burstFrames = burstFrames;
+            c.burstTag = burstTag;
+            return c;
+        }
+
+        @NonNull
+        Config asBurst(int frames, @NonNull String tag) {
+            burstFrames = frames;
+            burstTag = tag;
+            return this;
         }
 
         @NonNull
@@ -177,6 +190,26 @@ public final class RoundVideoRawProbe {
     public static final Config Q11 = new Config("Q11 phys7 RAW10 1920x1368 @60 + logical preview, zoom 1.0",
             "1", "7", RAW10, 1920, 1368, 60, 1.0f, 60, PREVIEW_LOGICAL, 1920, 1080, true);
 
+    // Phase 2 bursts: 1 s of RAW after a 1.5 s warm-up (AE/AF/AWB settle, preview to aim).
+    public static final Config BURST_FRONT_60 = new Config("Burst front 60 fps (1 s, phys 7)",
+            "1", "7", RAW10, 1920, 1368, 60, ZOOM_MIN, 12, PREVIEW_PHYSICAL, 1920, 1080, true)
+            .asBurst(60, "front60");
+    public static final Config BURST_FRONT_30 = new Config("Burst front 30 fps (1 s, phys 7)",
+            "1", "7", RAW10, 1920, 1368, 30, ZOOM_MIN, 12, PREVIEW_PHYSICAL, 1920, 1080, true)
+            .asBurst(30, "front30");
+    public static final Config BURST_BACK_60 = new Config("Burst back 60 fps (1 s, main lens)",
+            "0", null, RAW10, 2032, 1532, 60, 1.0f, 12, PREVIEW_LOGICAL, 1920, 1080, true)
+            .asBurst(60, "back60");
+    public static final Config BURST_BACK_30 = new Config("Burst back 30 fps (1 s, main lens)",
+            "0", null, RAW10, 2032, 1532, 30, 1.0f, 12, PREVIEW_LOGICAL, 1920, 1080, true)
+            .asBurst(30, "back30");
+    private static final long BURST_WARMUP_MS = 1500;
+
+    @NonNull
+    public static Config[] burstPresets() {
+        return new Config[]{BURST_FRONT_60, BURST_FRONT_30, BURST_BACK_60, BURST_BACK_30};
+    }
+
     @NonNull
     public static Config[] frontQueryMatrix() {
         return new Config[]{Q1, Q2, Q3, Q4, Q5, Q6, Q11, Q7, Q8, Q9, Q10};
@@ -214,6 +247,8 @@ public final class RoundVideoRawProbe {
     private long streamStartMs;
     private boolean loggedMetadataKeys;
     private float zoomUsed = Float.NaN;
+    private volatile RoundVideoRawBurstWriter burstWriter;
+    private String burstSummary;
 
     // Shared counters; guarded by "stats".
     private final Object stats = new Object();
@@ -331,6 +366,8 @@ public final class RoundVideoRawProbe {
         loggedMetadataKeys = false;
         report.setLength(0);
         zoomUsed = Float.NaN;
+        burstWriter = null;
+        burstSummary = null;
         synchronized (stats) {
             rawFrames = 0;
             rawFirstTs = 0;
@@ -467,7 +504,8 @@ public final class RoundVideoRawProbe {
 
     private void configureSession() {
         try {
-            rawReader = ImageReader.newInstance(config.rawWidth, config.rawHeight, config.format, 8);
+            rawReader = ImageReader.newInstance(config.rawWidth, config.rawHeight, config.format,
+                    config.burstFrames > 0 ? 16 : 8);
             rawReader.setOnImageAvailableListener(this::onRawImage, new Handler(rawThread.getLooper()));
             rawSurface = rawReader.getSurface();
             previewSurface = makePreviewSurface(config, previewTexture);
@@ -509,6 +547,20 @@ public final class RoundVideoRawProbe {
         // Phase 2 needs the shading map per frame, so measure with it switched on.
         b.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE,
                 CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON);
+        if (config.burstFrames > 0) {
+            try {
+                int[] oisData = cameraManager.getCameraCharacteristics(config.logicalId)
+                        .get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_OIS_DATA_MODES);
+                if (oisData != null) {
+                    for (int m : oisData) {
+                        if (m == CaptureRequest.STATISTICS_OIS_DATA_MODE_ON) {
+                            b.set(CaptureRequest.STATISTICS_OIS_DATA_MODE, m);
+                        }
+                    }
+                }
+            } catch (CameraAccessException ignore) {
+            }
+        }
         try {
             CameraCharacteristics c = cameraManager.getCameraCharacteristics(config.logicalId);
             int[] afModes = c.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES);
@@ -542,6 +594,7 @@ public final class RoundVideoRawProbe {
             }
             streamStartMs = SystemClock.elapsedRealtime();
             line("session configured, streaming");
+            if (config.burstFrames > 0) prepareBurst();
             cameraHandler.postDelayed(reportTick, REPORT_INTERVAL_MS);
             cameraHandler.postDelayed(endOfRun, config.durationSec * 1000L);
         }
@@ -601,6 +654,8 @@ public final class RoundVideoRawProbe {
                 if (dur != null) lastFrameDurationNs = dur;
                 if (active != null) lastActivePhysical = active;
             }
+            RoundVideoRawBurstWriter writer = burstWriter;
+            if (writer != null) writer.onResult(result);
             if (!loggedMetadataKeys && results >= 10) {
                 loggedMetadataKeys = true;
                 logMetadataAvailability(result);
@@ -837,9 +892,60 @@ public final class RoundVideoRawProbe {
                 Handler h = cameraHandler;
                 if (h != null) h.post(() -> line(s));
             }
-        } finally {
-            image.close();
+        } catch (RuntimeException e) {
+            FileLog.e(e);
         }
+        RoundVideoRawBurstWriter writer = burstWriter;
+        if (writer == null || !writer.offer(image)) image.close();
+    }
+
+    // ---------------------------------------------------------------- burst (phase 2)
+
+    private void prepareBurst() {
+        File base = context.getExternalFilesDir(null);
+        if (base == null) {
+            finish("no external files folder");
+            return;
+        }
+        String name = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date())
+                + "-" + config.burstTag;
+        File dir = new File(new File(base, "raw-bursts"), name);
+        if (!dir.isDirectory() && !dir.mkdirs()) {
+            finish("cannot create " + dir);
+            return;
+        }
+        RoundVideoRawBurstWriter writer = new RoundVideoRawBurstWriter(context, dir, config.burstFrames,
+                config.fps, config.physicalId, () -> {
+                    Handler h = cameraHandler;
+                    if (h != null) h.postDelayed(this::completeBurst, 400);
+                });
+        writer.startGyro();
+        burstWriter = writer;
+        line("burst: hold still, saving " + config.burstFrames + " frames in "
+                + BURST_WARMUP_MS + " ms to " + name);
+        cameraHandler.postDelayed(() -> {
+            if (running && !finished && burstWriter == writer) {
+                writer.startRecording();
+                line("burst: recording");
+            }
+        }, BURST_WARMUP_MS);
+    }
+
+    private void completeBurst() {
+        RoundVideoRawBurstWriter writer = burstWriter;
+        if (!running || finished || writer == null) return;
+        burstWriter = null;
+        try {
+            CameraCharacteristics logical = cameraManager.getCameraCharacteristics(config.logicalId);
+            CameraCharacteristics stream = config.physicalId != null
+                    ? cameraManager.getCameraCharacteristics(config.physicalId) : logical;
+            burstSummary = writer.finish(stream, logical, config.label, config.format);
+        } catch (CameraAccessException | RuntimeException e) {
+            FileLog.e(e);
+            burstSummary = "burst metadata failed: " + e;
+        }
+        line(burstSummary);
+        finish(null);
     }
 
     // ---------------------------------------------------------------- finish
@@ -847,6 +953,13 @@ public final class RoundVideoRawProbe {
     private void finish(@Nullable String failure) {
         if (!running || finished || querying) return;
         finished = true;
+        RoundVideoRawBurstWriter writer = burstWriter;
+        if (writer != null) {
+            burstWriter = null;
+            writer.abort();
+            if (failure == null) failure = "burst incomplete (timed out)";
+            line("burst aborted: " + failure);
+        }
         if (cameraHandler != null) {
             cameraHandler.removeCallbacks(reportTick);
             cameraHandler.removeCallbacks(endOfRun);
